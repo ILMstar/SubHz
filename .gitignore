@@ -1,4 +1,6 @@
 # Build artifacts
+build/
+cmake-build-*/
 *.exe
 *.o
 *.obj
@@ -7,6 +9,12 @@
 *.ilk
 *.log
 *.cfg
+config.json
+
+# Steinberg ASIO SDK (never commit or redistribute proprietary SDK files)
+*asiosdk*/
+*ASIOSDK*/
+asio_sdk/
 
 # Shared libraries / DLLs
 *.dll

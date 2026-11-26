@@ -20,17 +20,12 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-raylib
-      - name: Compile SubHz
+      - name: Configure and build with CMake
         run: |
-          g++ -std=c++17 -O3 -Wall -Wextra -Werror main.cpp subhz_miniaudio_backend.cpp -o SubHz.exe \
-            -static-libgcc -static-libstdc++ \
-            -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic \
-            -lraylib -lopengl32 -lgdi32 -lwinmm
-      - name: Compile and run offline test suite
-        run: |
-          g++ -std=c++17 -O3 -Wall -Wextra -Werror tests.cpp subhz_miniaudio_backend.cpp -o tests.exe \
-            -static-libgcc -static-libstdc++ \
-            -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic \
-            -lwinmm
-          ./tests.exe
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSUBHZ_WERROR=ON
+          cmake --build build
+      - name: Run offline test suite
+        run: ctest --test-dir build --output-on-failure

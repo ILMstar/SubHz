@@ -20,31 +20,54 @@ if not defined UCRT_BIN (
 )
 if defined UCRT_BIN set "PATH=%UCRT_BIN%;%PATH%"
 
+set "EXTRA_CMAKE_ARGS="
 if /I "%~1"=="test" (
-    echo Building and running offline verification suite ^(tests.cpp^)...
-    g++ -std=c++17 -O3 -Wall -Wextra tests.cpp subhz_miniaudio_backend.cpp -o subhz_tests.exe ^
-      -static-libgcc -static-libstdc++ ^
-      -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic ^
-      -lwinmm
+    set "BUILD_MODE=test"
+    shift
+) else (
+    set "BUILD_MODE=app"
+)
+:parse_args
+if "%~1"=="" goto args_done
+set "EXTRA_CMAKE_ARGS=%EXTRA_CMAKE_ARGS% %1"
+shift
+goto parse_args
+:args_done
+
+if not exist "build\build.ninja" (
+    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release !EXTRA_CMAKE_ARGS!
+    if !ERRORLEVEL! neq 0 (
+        echo CMake configure failed with error !ERRORLEVEL!
+        popd
+        exit /b !ERRORLEVEL!
+    )
+) else if not "!EXTRA_CMAKE_ARGS!"=="" (
+    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release !EXTRA_CMAKE_ARGS!
+    if !ERRORLEVEL! neq 0 (
+        echo CMake reconfigure failed with error !ERRORLEVEL!
+        popd
+        exit /b !ERRORLEVEL!
+    )
+)
+
+if "%BUILD_MODE%"=="test" (
+    echo Building and running offline verification suite ^(subhz_tests^)...
+    cmake --build build --target subhz_tests
     if !ERRORLEVEL! neq 0 (
         echo Test build failed with error !ERRORLEVEL!
         popd
         exit /b !ERRORLEVEL!
     )
-    .\subhz_tests.exe
+    .\build\subhz_tests.exe
     set "TEST_EXIT=!ERRORLEVEL!"
-    del /Q subhz_tests.exe 2>nul
     popd
     exit /b !TEST_EXIT!
 )
 
 echo Building SubHz...
-g++ -std=c++17 -O3 -Wall -Wextra main.cpp subhz_miniaudio_backend.cpp -o SubHz.exe ^
-  -static-libgcc -static-libstdc++ ^
-  -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic ^
-  -lraylib -lopengl32 -lgdi32 -lwinmm
-
+cmake --build build --target SubHz
 if !ERRORLEVEL! equ 0 (
+    copy /Y "build\SubHz.exe" "SubHz.exe" >nul
     if defined UCRT_BIN (
         if not exist "libraylib.dll" if exist "%UCRT_BIN%\libraylib.dll" copy /Y "%UCRT_BIN%\libraylib.dll" . >nul
         if not exist "glfw3.dll"     if exist "%UCRT_BIN%\glfw3.dll"     copy /Y "%UCRT_BIN%\glfw3.dll" . >nul
