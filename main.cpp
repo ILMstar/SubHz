@@ -83,10 +83,14 @@ static bool PointInRect(Vector2 p, int x, int y, int w, int h) {
            p.y >= static_cast<float>(y) && p.y <= static_cast<float>(y + h);
 }
 
+static bool gUiBlocked = false;
+
 static bool DrawButton(int x, int y, int w, int h, const char* text, int fontSize,
-                       Color fg, Color bg, Color border, bool active = false) {
+                       Color fg, Color bg, Color border, bool active = false,
+                       bool ignoreBlock = false) {
     const Vector2 m       = GetMousePosition();
-    const bool    hovered = PointInRect(m, x, y, w, h);
+    const bool    canHit  = ignoreBlock || !gUiBlocked;
+    const bool    hovered = canHit && PointInRect(m, x, y, w, h);
     const Color   fill    = active  ? BlendColor(bg, border, 0.28f)
                           : hovered ? BlendColor(bg, RAYWHITE, 0.10f)
                                     : bg;
@@ -108,7 +112,9 @@ static void DrawRotaryKnob(int id, int cx, int cy, int radius, const char* label
     const Vector2 m       = GetMousePosition();
     const float   dx      = m.x - static_cast<float>(cx);
     const float   dy      = m.y - static_cast<float>(cy);
-    const bool    hovered = (dx * dx + dy * dy) <= static_cast<float>((radius + 8) * (radius + 8));
+    const bool    hovered = !gUiBlocked && ((dx * dx + dy * dy) <= static_cast<float>((radius + 8) * (radius + 8)));
+
+    if (gUiBlocked) activeKnobId = -1;
 
     if (hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         activeKnobId = id;
@@ -185,9 +191,10 @@ static void DrawRotaryKnob(int id, int cx, int cy, int radius, const char* label
 }
 
 // -------------------------------------------------------------------------------------
-//  1. Top Studio Toolbar (Preset switcher, Save/Load JSON, Amp Branding, Quick Status)
+//  1. Top Studio Toolbar (Preset switcher, Save/Load JSON, Telemetry/RTL/XRUN, Quick Status)
 // -------------------------------------------------------------------------------------
-static void DrawTopToolbar(AudioEngine& engine, int screenW, bool& vsyncOn) {
+static void DrawTopToolbar(AudioEngine& engine, int screenW, bool& vsyncOn,
+                           bool& settingsModalOpen, float xrunFlashTimer) {
     constexpr int kBarH = 38;
     DrawRectangle(0, 0, screenW, kBarH, ui_col::kTopBarBg);
     DrawLine(0, kBarH - 1, screenW, kBarH - 1, ui_col::kGrid);
@@ -202,11 +209,11 @@ static void DrawTopToolbar(AudioEngine& engine, int screenW, bool& vsyncOn) {
     }
     x += 26;
 
-    constexpr int kPresetBoxW = 196;
+    constexpr int kPresetBoxW = 186;
     DrawRectangle(x, kBtnY, kPresetBoxW, kBtnH, Color{ 0x10, 0x10, 0x14, 0xFF });
     DrawRectangleLines(x, kBtnY, kPresetBoxW, kBtnH, ui_col::kBrassMid);
     const char* presetLabel = TextFormat("%s%s", engine.PresetModified() ? "*" : "", engine.PresetName());
-    DrawText(presetLabel, x + 8, kBtnY + 6, 14, ui_col::kBrassHi);
+    DrawText(presetLabel, x + 8, kBtnY + 6, 13, ui_col::kBrassHi);
     x += kPresetBoxW + 2;
 
     if (DrawButton(x, kBtnY, 24, kBtnH, ">", 14, LIGHTGRAY, ui_col::kPanelBg, ui_col::kBrassHi)) {
@@ -214,37 +221,36 @@ static void DrawTopToolbar(AudioEngine& engine, int screenW, bool& vsyncOn) {
     }
     x += 30;
 
-    if (DrawButton(x, kBtnY, 64, kBtnH, "SAVE [S]", 11, RAYWHITE, ui_col::kPanelBg, ui_col::kNeon)) {
+    if (DrawButton(x, kBtnY, 62, kBtnH, "SAVE [S]", 10, RAYWHITE, ui_col::kPanelBg, ui_col::kNeon)) {
         engine.SaveRigPresetJson(cfg::kPresetJsonFile);
     }
-    x += 68;
+    x += 66;
 
-    if (DrawButton(x, kBtnY, 64, kBtnH, "LOAD [L]", 11, RAYWHITE, ui_col::kPanelBg, ui_col::kNeonLow)) {
+    if (DrawButton(x, kBtnY, 62, kBtnH, "LOAD [L]", 10, RAYWHITE, ui_col::kPanelBg, ui_col::kNeonLow)) {
         engine.LoadRigPresetJson(cfg::kPresetJsonFile);
     }
+    x += 72;
 
-    // Center Brand Title
+    // Center Brand Title (only if wide enough not to collide with telemetry)
     const char* brand = "SubHz";
-    const int   bw    = MeasureText(brand, 22);
+    const int   bw    = MeasureText(brand, 20);
     const int   bx    = screenW / 2 - bw / 2;
-    DrawText(brand, bx + 1, 9, 22, Color{ 0x00, 0x00, 0x00, 0xAA });
-    DrawText(brand, bx,     8, 22, ui_col::kBrassHi);
 
-    // Right status controls
+    // Right status controls: [Telemetry | RTL] [XRUN] [VSYNC] [MUTED/LIVE]
     int rx = screenW - 12;
 
     const bool muted = engine.Muted();
-    rx -= 98;
-    if (DrawButton(rx, kBtnY, 98, kBtnH, muted ? "MUTED [SPC]" : "LIVE [SPC]", 11,
+    rx -= 96;
+    if (DrawButton(rx, kBtnY, 96, kBtnH, muted ? "MUTED [SPC]" : "LIVE [SPC]", 11,
                    muted ? RAYWHITE : ui_col::kBackground,
                    muted ? ui_col::kTuneRed : ui_col::kTuneGreen,
                    muted ? ui_col::kTuneRed : ui_col::kTuneGreen, true)) {
         engine.ToggleMute();
     }
 
-    rx -= 88;
-    if (DrawButton(rx, kBtnY, 82, kBtnH,
-                   TextFormat("%s %d", vsyncOn ? "VSYNC" : "180Hz", GetFPS()), 11,
+    rx -= 80;
+    if (DrawButton(rx, kBtnY, 74, kBtnH,
+                   TextFormat("%s %d", vsyncOn ? "VSYNC" : "180Hz", GetFPS()), 10,
                    LIGHTGRAY, ui_col::kPanelBg, ui_col::kGrid)) {
         vsyncOn = !vsyncOn;
         if (vsyncOn) {
@@ -256,20 +262,39 @@ static void DrawTopToolbar(AudioEngine& engine, int screenW, bool& vsyncOn) {
         }
     }
 
-    rx -= 136;
-    if (!engine.Running() || engine.DeviceLost()) {
-        if (DrawButton(rx, kBtnY, 130, kBtnH, "DEVICE LOST [E]", 11,
-                       RAYWHITE, ui_col::kTuneRed, ui_col::kTuneRed, true)) {
-            engine.ToggleDriverMode();
-        }
-    } else {
-        const bool excl = engine.Exclusive();
-        if (DrawButton(rx, kBtnY, 130, kBtnH,
-                       excl ? "WASAPI EXCL [E]" : "WASAPI SHARED [E]", 11,
-                       excl ? ui_col::kNeon : ui_col::kTuneGreen,
-                       ui_col::kPanelBg, excl ? ui_col::kNeon : ui_col::kTuneGreen)) {
-            engine.ToggleDriverMode();
-        }
+    const uint64_t xruns   = engine.XrunCount();
+    const bool     xrunHot = (xruns > 0) || (xrunFlashTimer > 0.0f);
+    const char*    xrunTxt = (xruns > 0)
+                           ? TextFormat("XRUN:%llu", static_cast<unsigned long long>(xruns))
+                           : "XRUN";
+    const int      xrunW   = std::max(50, MeasureText(xrunTxt, 10) + 14);
+    rx -= (xrunW + 6);
+    if (DrawButton(rx, kBtnY, xrunW, kBtnH, xrunTxt, 10,
+                   xrunHot ? RAYWHITE : DARKGRAY,
+                   xrunHot ? ui_col::kTuneRed : ui_col::kPanelBg,
+                   xrunHot ? ui_col::kTuneRed : ui_col::kGrid, xrunHot)) {
+        engine.ResetXrunCount();
+    }
+
+    const AudioStreamMetrics m = engine.StreamMetrics();
+    const char* telTxt = (!engine.Running() || engine.DeviceLost())
+                       ? "AUDIO LOST - CLICK [F3]"
+                       : TextFormat("%s | %u smp | %.1f kHz | RTL: %.1f ms",
+                                    HostApiDisplayName(m.activeHostApi), m.bufferFrames,
+                                    m.sampleRate / 1000.0, m.roundTripLatencyMs);
+    const int telW = std::clamp(MeasureText(telTxt, 11) + 20, 210, 310);
+    rx -= (telW + 6);
+    const bool telWarn = (!engine.Running() || engine.DeviceLost());
+    if (DrawButton(rx, kBtnY, telW, kBtnH, telTxt, 11,
+                   telWarn ? RAYWHITE : (m.activeHostApi == HostApiKind::Asio ? ui_col::kNeon : ui_col::kTuneGreen),
+                   telWarn ? ui_col::kTuneRed : ui_col::kPanelBg,
+                   telWarn ? ui_col::kTuneRed : ui_col::kBrassMid, settingsModalOpen || telWarn)) {
+        settingsModalOpen = !settingsModalOpen;
+    }
+
+    if (bx > x + 8 && (bx + bw + 8) < rx) {
+        DrawText(brand, bx + 1, 9, 20, Color{ 0x00, 0x00, 0x00, 0xAA });
+        DrawText(brand, bx,     8, 20, ui_col::kBrassHi);
     }
 }
 
@@ -591,11 +616,17 @@ static void DrawSignalChainStage(AudioEngine& engine, int x, int y, int w, int h
 
     const Vector2 mouse = GetMousePosition();
     int hoverSlot = -1;
-    for (int s = 0; s < cfg::kNumDspSlots; ++s) {
-        const int px = rackLeft + s * slotStep + (slotStep - pedalW) / 2;
-        if (PointInRect(mouse, px, pedalY, pedalW, pedalH)) {
-            hoverSlot = s;
+    if (!gUiBlocked) {
+        for (int s = 0; s < cfg::kNumDspSlots; ++s) {
+            const int px = rackLeft + s * slotStep + (slotStep - pedalW) / 2;
+            if (PointInRect(mouse, px, pedalY, pedalW, pedalH)) {
+                hoverSlot = s;
+            }
         }
+    }
+    if (gUiBlocked) {
+        dragSlot  = -1;
+        dragMoved = false;
     }
 
     if (hoverSlot >= 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -716,7 +747,8 @@ static void DrawSignalChainStage(AudioEngine& engine, int x, int y, int w, int h
 // -------------------------------------------------------------------------------------
 static void DrawRightSidebar(AudioEngine& engine, TunerTracker& tunerTracker,
                              const TunerReading& tuner, float smoothedCents,
-                             float smoothedHz, int x, int y, int w, int h) {
+                             float smoothedHz, int x, int y, int w, int h,
+                             bool& settingsModalOpen) {
     DrawRectangle(x, y, w, h, ui_col::kSidebarBg);
     DrawLine(x, y, x, y + h, ui_col::kGrid);
 
@@ -833,26 +865,223 @@ static void DrawRightSidebar(AudioEngine& engine, TunerTracker& tunerTracker,
     curY += kPresetsH + 10;
 
     // ---- Card 3: Audio Endpoints & Hardware Routing --------------------------------
-    const int ioH = std::max(110, y + h - curY - pad);
+    const int ioH = std::max(132, y + h - curY - pad);
     DrawRectangle(cardX, curY, cardW, ioH, ui_col::kPanelBg);
     DrawRectangleLines(cardX, curY, cardW, ioH, ui_col::kGrid);
     DrawText("AUDIO I/O ENDPOINTS", cardX + 10, curY + 8, 11, ui_col::kBrassHi);
 
-    if (DrawButton(cardX + 8, curY + 28, cardW - 16, 26,
+    if (DrawButton(cardX + cardW - 96, curY + 5, 88, 18, "SETTINGS [F3]", 10,
+                   ui_col::kBrassHi, Color{ 0x14, 0x14, 0x18, 0xFF }, ui_col::kBrassMid)) {
+        settingsModalOpen = !settingsModalOpen;
+    }
+
+    if (DrawButton(cardX + 8, curY + 28, cardW - 16, 24,
                    TextFormat("IN [D]: %.28s", engine.CaptureName()), 11,
                    LIGHTGRAY, Color{ 0x14, 0x14, 0x18, 0xFF }, ui_col::kNeon)) {
         engine.CycleCaptureDevice();
     }
-    if (DrawButton(cardX + 8, curY + 58, cardW - 16, 26,
+    if (DrawButton(cardX + 8, curY + 56, cardW - 16, 24,
                    TextFormat("OUT [F2]: %.26s", engine.PlaybackName()), 11,
                    LIGHTGRAY, Color{ 0x14, 0x14, 0x18, 0xFF }, ui_col::kNeonLow)) {
         engine.CyclePlaybackDevice();
     }
 
-    const LatencyInfo lat = engine.Latency();
-    DrawText(TextFormat("Buffer: %ux%u @ %.1fkHz  |  RT ~%.1f ms",
-                        lat.periodFrames, lat.periods, lat.sampleRate / 1000.0f, lat.roundTripMs),
-             cardX + 10, curY + 90, 11, GRAY);
+    const AudioStreamMetrics m = engine.StreamMetrics();
+    DrawText(TextFormat("%s | %u smp | %.1f kHz | RTL: %.1f ms",
+                        HostApiDisplayName(m.activeHostApi), m.bufferFrames,
+                        m.sampleRate / 1000.0, m.roundTripLatencyMs),
+             cardX + 10, curY + 86, 10, ui_col::kNeon);
+    DrawText(TextFormat("In: %.1f ms + Out: %.1f ms  |  XRuns: %llu",
+                        m.inputLatencyMs, m.outputLatencyMs,
+                        static_cast<unsigned long long>(engine.XrunCount())),
+             cardX + 10, curY + 102, 10, engine.XrunCount() > 0 ? ui_col::kTuneRed : GRAY);
+}
+
+// -------------------------------------------------------------------------------------
+//  4b. Audio Settings Modal Overlay ([F3] or Top Telemetry Bar)
+// -------------------------------------------------------------------------------------
+static void DrawAudioSettingsModal(AudioEngine& engine, int screenW, int screenH, bool& open) {
+    if (!open) return;
+
+    DrawRectangle(0, 0, screenW, screenH, Fade(BLACK, 0.68f));
+
+    const int mw = std::min(580, screenW - 40);
+    const int mh = std::min(400, screenH - 40);
+    const int mx = (screenW - mw) / 2;
+    const int my = (screenH - mh) / 2;
+
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !PointInRect(GetMousePosition(), mx, my, mw, mh)) {
+        open = false;
+        return;
+    }
+
+    DrawRectangle(mx, my, mw, mh, ui_col::kTopBarBg);
+    DrawRectangleLinesEx({ static_cast<float>(mx), static_cast<float>(my),
+                           static_cast<float>(mw), static_cast<float>(mh) },
+                         2.0f, ui_col::kBrassHi);
+
+    DrawText("AUDIO I/O & DRIVER SETTINGS", mx + 16, my + 14, 15, ui_col::kBrassHi);
+    if (DrawButton(mx + mw - 78, my + 10, 64, 24, "CLOSE [ESC]", 10,
+                   LIGHTGRAY, ui_col::kPanelBg, ui_col::kGrid, false, true)) {
+        open = false;
+        return;
+    }
+    DrawLine(mx + 12, my + 42, mx + mw - 12, my + 42, ui_col::kGrid);
+
+    const AudioStreamConfig& desired = engine.DesiredConfig();
+    const AudioStreamMetrics m       = engine.StreamMetrics();
+    const HostApiKind        curApi  = engine.ActiveHostApi();
+    int cy = my + 54;
+
+    // 1. Driver / Host API pills
+    DrawText("DRIVER / HOST API", mx + 16, cy, 11, GRAY);
+    cy += 18;
+    const auto apis = engine.AvailableHostApis();
+    int ax = mx + 16;
+    if (DrawButton(ax, cy, 62, 26, "AUTO", 10,
+                   desired.hostApi == HostApiKind::Auto ? ui_col::kBrassHi : LIGHTGRAY,
+                   ui_col::kPanelBg,
+                   desired.hostApi == HostApiKind::Auto ? ui_col::kBrassHi : ui_col::kGrid,
+                   desired.hostApi == HostApiKind::Auto, true)) {
+        engine.SetHostApi(HostApiKind::Auto);
+    }
+    ax += 68;
+    for (HostApiKind api : apis) {
+        const char* label = HostApiDisplayName(api);
+        const int   bw    = std::max(68, MeasureText(label, 10) + 18);
+        const bool  sel   = (desired.hostApi == api) || (desired.hostApi == HostApiKind::Auto && m.activeHostApi == api);
+        if (DrawButton(ax, cy, bw, 26, label, 10,
+                       sel ? ui_col::kNeon : LIGHTGRAY,
+                       ui_col::kPanelBg, sel ? ui_col::kNeon : ui_col::kGrid, sel, true)) {
+            engine.SetHostApi(api);
+        }
+        ax += bw + 6;
+    }
+    cy += 40;
+
+    // Enumerate devices for the active API
+    const auto devs = engine.EnumerateDevices(curApi);
+    std::vector<AudioDeviceInfo> inDevs;
+    std::vector<AudioDeviceInfo> outDevs;
+    for (const auto& d : devs) {
+        if (d.maxInputChannels > 0)  inDevs.push_back(d);
+        if (d.maxOutputChannels > 0) outDevs.push_back(d);
+    }
+
+    auto cycleNamedDevice = [&](const std::vector<AudioDeviceInfo>& list,
+                                const std::string& current, int delta) -> std::string {
+        const int count = static_cast<int>(list.size()) + 1; // index 0 = System Default ("")
+        int idx = 0;
+        if (!current.empty()) {
+            for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+                if (list[i].name == current) {
+                    idx = i + 1;
+                    break;
+                }
+            }
+        }
+        idx = ((idx + delta) % count + count) % count;
+        return (idx == 0) ? std::string{} : list[idx - 1].name;
+    };
+
+    // 2. Input Device
+    const bool isAsio = (curApi == HostApiKind::Asio);
+    DrawText(isAsio ? "ASIO DRIVER (DUPLEX)" : "INPUT DEVICE (ADC)", mx + 16, cy, 11, GRAY);
+    cy += 18;
+    const std::string inLabel = desired.inputDeviceName.empty()
+                              ? std::string("Default (") + m.inputDeviceName + ")"
+                              : desired.inputDeviceName;
+    if (DrawButton(mx + 16, cy, 28, 26, "<", 14, LIGHTGRAY, ui_col::kPanelBg, ui_col::kBrassHi, false, true)) {
+        engine.SetInputDeviceByName(cycleNamedDevice(inDevs, desired.inputDeviceName, -1));
+    }
+    DrawRectangle(mx + 48, cy, mw - 128, 26, Color{ 0x10, 0x10, 0x14, 0xFF });
+    DrawRectangleLines(mx + 48, cy, mw - 128, 26, ui_col::kNeon);
+    DrawText(TextFormat("%.56s", inLabel.c_str()), mx + 56, cy + 7, 11, RAYWHITE);
+    if (DrawButton(mx + mw - 74, cy, 28, 26, ">", 14, LIGHTGRAY, ui_col::kPanelBg, ui_col::kBrassHi, false, true)) {
+        engine.SetInputDeviceByName(cycleNamedDevice(inDevs, desired.inputDeviceName, +1));
+    }
+    cy += 38;
+
+    // 3. Output Device
+    DrawText("OUTPUT DEVICE (DAC)", mx + 16, cy, 11, GRAY);
+    cy += 18;
+    const std::string outLabel = desired.outputDeviceName.empty()
+                               ? std::string("Default (") + m.outputDeviceName + ")"
+                               : desired.outputDeviceName;
+    if (DrawButton(mx + 16, cy, 28, 26, "<", 14, LIGHTGRAY, ui_col::kPanelBg, ui_col::kBrassHi, false, true)) {
+        engine.SetOutputDeviceByName(cycleNamedDevice(outDevs, desired.outputDeviceName, -1));
+    }
+    DrawRectangle(mx + 48, cy, mw - 128, 26, Color{ 0x10, 0x10, 0x14, 0xFF });
+    DrawRectangleLines(mx + 48, cy, mw - 128, 26, ui_col::kNeonLow);
+    DrawText(TextFormat("%.56s", outLabel.c_str()), mx + 56, cy + 7, 11, RAYWHITE);
+    if (DrawButton(mx + mw - 74, cy, 28, 26, ">", 14, LIGHTGRAY, ui_col::kPanelBg, ui_col::kBrassHi, false, true)) {
+        engine.SetOutputDeviceByName(cycleNamedDevice(outDevs, desired.outputDeviceName, +1));
+    }
+    cy += 40;
+
+    // 4. Sample Rate (populated dynamically from device capabilities)
+    DrawText("SAMPLE RATE (DYNAMIC NEGOTIATION)", mx + 16, cy, 11, GRAY);
+    cy += 18;
+    std::vector<double> availRates;
+    for (const auto& d : outDevs) {
+        if ((desired.outputDeviceName.empty() && d.isDefaultOutput) || d.name == desired.outputDeviceName) {
+            availRates = d.supportedSampleRates;
+            break;
+        }
+    }
+    if (availRates.empty()) availRates = { 44100.0, 48000.0, 88200.0, 96000.0 };
+
+    int sx = mx + 16;
+    if (DrawButton(sx, cy, 90, 26, "AUTO (NATIVE)", 10,
+                   desired.sampleRate <= 0.0 ? ui_col::kBrassHi : LIGHTGRAY,
+                   ui_col::kPanelBg,
+                   desired.sampleRate <= 0.0 ? ui_col::kBrassHi : ui_col::kGrid,
+                   desired.sampleRate <= 0.0, true)) {
+        engine.SetPreferredSampleRate(0.0);
+    }
+    sx += 96;
+    for (double sr : availRates) {
+        if (sx + 76 > mx + mw - 16) break;
+        const bool sel = desired.sampleRate > 0.0 && std::fabs(desired.sampleRate - sr) < 1.0;
+        const char* srTxt = TextFormat("%.1f kHz", sr / 1000.0);
+        if (DrawButton(sx, cy, 72, 26, srTxt, 10,
+                       sel ? ui_col::kNeon : LIGHTGRAY,
+                       ui_col::kPanelBg, sel ? ui_col::kNeon : ui_col::kGrid, sel, true)) {
+            engine.SetPreferredSampleRate(sr);
+        }
+        sx += 78;
+    }
+    cy += 40;
+
+    // 5. Buffer Size selector
+    DrawText("BUFFER SIZE (SAMPLES)", mx + 16, cy, 11, GRAY);
+    cy += 18;
+    int bx = mx + 16;
+    for (uint32_t buf : { 32u, 64u, 128u, 256u, 512u, 1024u }) {
+        const bool sel = (desired.bufferFrames == buf);
+        if (DrawButton(bx, cy, 66, 26, TextFormat("%u smp", buf), 10,
+                       sel ? ui_col::kNeonLow : LIGHTGRAY,
+                       ui_col::kPanelBg, sel ? ui_col::kNeonLow : ui_col::kGrid, sel, true)) {
+            engine.SetBufferFrames(buf);
+        }
+        bx += 72;
+    }
+
+    // 6. Live Hardware Telemetry Footer
+    const int fy = my + mh - 42;
+    DrawLine(mx + 12, fy - 6, mx + mw - 12, fy - 6, ui_col::kGrid);
+    DrawText(TextFormat("Active: %s | %u smp | %.1f kHz | In: %.2f ms + Out: %.2f ms = RTL: %.2f ms",
+                        HostApiDisplayName(m.activeHostApi), m.bufferFrames,
+                        m.sampleRate / 1000.0, m.inputLatencyMs, m.outputLatencyMs, m.roundTripLatencyMs),
+             mx + 16, fy + 6, 11, ui_col::kNeon);
+    const uint64_t xr = engine.XrunCount();
+    if (DrawButton(mx + mw - 124, fy + 2, 108, 22,
+                   TextFormat("XRUNS: %llu (RST)", static_cast<unsigned long long>(xr)), 10,
+                   xr > 0 ? RAYWHITE : GRAY,
+                   xr > 0 ? ui_col::kTuneRed : ui_col::kPanelBg,
+                   xr > 0 ? ui_col::kTuneRed : ui_col::kGrid, xr > 0, true)) {
+        engine.ResetXrunCount();
+    }
 }
 
 // -------------------------------------------------------------------------------------
@@ -948,6 +1177,7 @@ int main() {
     if (vsyncOn) winFlags |= FLAG_VSYNC_HINT;
     SetConfigFlags(winFlags);
     InitWindow(cfg::kWidth, cfg::kHeight, "SubHz - Studio Bass DSP Rig & Visualizer");
+    SetExitKey(KEY_NULL);
     SetWindowMinSize(cfg::kMinWidth, cfg::kMinHeight);
     SetTargetFPS(vsyncOn ? 0 : cfg::kTargetFps);
 
@@ -998,10 +1228,14 @@ int main() {
     bool  bannerWarning = false;
     float bannerTimer   = 0.0f;
 
-    int   activeKnobId  = -1;
-    int   dragRackSlot  = -1;
-    float dragStartX    = 0.0f;
-    bool  dragMoved     = false;
+    int   activeKnobId      = -1;
+    int   dragRackSlot      = -1;
+    float dragStartX        = 0.0f;
+    bool  dragMoved         = false;
+    bool  settingsModalOpen = false;
+    bool  shouldExit        = false;
+    uint64_t prevXruns      = engine->XrunCount();
+    float xrunFlashTimer    = 0.0f;
 
     struct BarBinSpec {
         bool   useLowBand;
@@ -1052,7 +1286,7 @@ int main() {
     size_t lastLowWetWrite = 0;
 
     // ---- Main loop ------------------------------------------------------------------
-    while (!WindowShouldClose()) {
+    while (!WindowShouldClose() && !shouldExit) {
         const float dt      = GetFrameTime();
         const int   screenW = std::max(GetScreenWidth(),  cfg::kMinWidth);
         const int   screenH = std::max(GetScreenHeight(), cfg::kMinHeight);
@@ -1060,7 +1294,17 @@ int main() {
             rebuildBarSpecs(engine->SampleRate(), engine->LowBandSampleRate());
         }
 
-        // 1. Keyboard Controls
+        if (IsKeyPressed(KEY_F3)) {
+            settingsModalOpen = !settingsModalOpen;
+        }
+        if (IsKeyPressed(KEY_ESCAPE)) {
+            if (settingsModalOpen) settingsModalOpen = false;
+            else                   shouldExit = true;
+        }
+        gUiBlocked = settingsModalOpen;
+
+        // 1. Keyboard Controls (skip global hotkeys while Settings modal is open)
+        if (!settingsModalOpen) {
         auto KeyStep = [](int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); };
         const float step = std::pow(10.0f, cfg::kTrimStepDb / 20.0f);
         if (KeyStep(KEY_UP))           engine->SetTrim(engine->Trim() * step);
@@ -1104,6 +1348,7 @@ int main() {
                 SetTargetFPS(cfg::kTargetFps);
             }
         }
+        }
 
         // Poll engine status notices
         bool noticeWarn = false;
@@ -1121,6 +1366,13 @@ int main() {
                                                      : std::max(0.0f, limitLedTime - dt);
         adcClipTime  = engine->ConsumeAdcClipEvent() ? cfg::kLimitLedHoldSec
                                                      : std::max(0.0f, adcClipTime - dt);
+        const uint64_t curXruns = engine->XrunCount();
+        if (curXruns > prevXruns) {
+            xrunFlashTimer = 1.5f;
+        } else {
+            xrunFlashTimer = std::max(0.0f, xrunFlashTimer - dt);
+        }
+        prevXruns = curXruns;
 
         // 3. DRY tap -> tuner
         const float binWidthHz = engine->SampleRate() / static_cast<float>(cfg::kFftSize);
@@ -1199,11 +1451,12 @@ int main() {
                              dragRackSlot, dragStartX, dragMoved);
 
         DrawRightSidebar(*engine, tunerTracker, tuner, smoothedCents, smoothedHz,
-                         stageW, bodyY, sideW, bodyH);
+                         stageW, bodyY, sideW, bodyH, settingsModalOpen);
 
-        DrawTopToolbar(*engine, screenW, vsyncOn);
+        DrawTopToolbar(*engine, screenW, vsyncOn, settingsModalOpen, xrunFlashTimer);
         DrawBottomMeterBar(*engine, screenW, screenH, inMeterDb, outMeterDb,
                            limitLedTime > 0.0f, adcClipTime > 0.0f);
+        DrawAudioSettingsModal(*engine, screenW, screenH, settingsModalOpen);
 
         EndDrawing();
     }
