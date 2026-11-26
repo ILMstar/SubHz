@@ -401,11 +401,12 @@ private:
             return false;
         }
 
-        // Pre-allocate mono-to-stereo scratch before the stream thread starts
-        actualInChannels_ = inCh;
+        // Pre-allocate mono-to-stereo and stereo-to-mono scratch before the stream thread starts
+        actualInChannels_  = inCh;
         actualOutChannels_ = outCh;
-        const size_t scratchCapacityFrames = std::max<size_t>(config.bufferFrames, 4096u);
+        const size_t scratchCapacityFrames = std::max<size_t>(config.bufferFrames, 16384u);
         monoExpandScratch_.assign(scratchCapacityFrames * 2, 0.0f);
+        monoOutScratch_.assign(scratchCapacityFrames * 2, 0.0f);
         activeSampleRate_ = chosenRate;
 
         const unsigned long reqFrames = config.bufferFrames > 0
@@ -473,17 +474,31 @@ private:
         float*       outPtr = static_cast<float*>(output);
 
         if (self->callback_) {
-            if (inPtr && self->actualInChannels_ == 1 &&
-                frameCount * 2 <= self->monoExpandScratch_.size()) {
-                for (unsigned long i = 0; i < frameCount; ++i) {
-                    const float s = inPtr[i];
-                    self->monoExpandScratch_[2 * i]     = s;
-                    self->monoExpandScratch_[2 * i + 1] = s;
+            const float* cbIn = inPtr;
+            if (inPtr && self->actualInChannels_ == 1) {
+                if (frameCount * 2 <= self->monoExpandScratch_.size()) {
+                    for (unsigned long i = 0; i < frameCount; ++i) {
+                        const float s = inPtr[i];
+                        self->monoExpandScratch_[2 * i]     = s;
+                        self->monoExpandScratch_[2 * i + 1] = s;
+                    }
+                    cbIn = self->monoExpandScratch_.data();
+                } else {
+                    cbIn = nullptr;
                 }
-                self->callback_(self->monoExpandScratch_.data(), outPtr,
+            }
+
+            const bool foldMonoOut = (outPtr != nullptr && self->actualOutChannels_ == 1);
+            if (foldMonoOut && frameCount * 2 <= self->monoOutScratch_.size()) {
+                self->callback_(cbIn, self->monoOutScratch_.data(),
                                 static_cast<uint32_t>(frameCount), self->activeSampleRate_);
+                for (unsigned long i = 0; i < frameCount; ++i) {
+                    outPtr[i] = self->monoOutScratch_[2 * i];
+                }
+            } else if (foldMonoOut) {
+                std::memset(outPtr, 0, frameCount * sizeof(float));
             } else {
-                self->callback_(inPtr, outPtr,
+                self->callback_(cbIn, outPtr,
                                 static_cast<uint32_t>(frameCount), self->activeSampleRate_);
             }
         } else if (outPtr) {
@@ -508,6 +523,7 @@ private:
     AudioStreamMetrics  metrics_{};
     AudioCallback       callback_;
     std::vector<float>  monoExpandScratch_;
+    std::vector<float>  monoOutScratch_;
     uint32_t            actualInChannels_  = cfg::kChannelsIn;
     uint32_t            actualOutChannels_ = cfg::kChannelsOut;
     double              activeSampleRate_  = static_cast<double>(cfg::kSampleRate);

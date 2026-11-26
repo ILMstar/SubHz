@@ -29,8 +29,17 @@ if /I "%~1"=="test" (
 )
 :parse_args
 if "%~1"=="" goto args_done
-set "EXTRA_CMAKE_ARGS=%EXTRA_CMAKE_ARGS% %1"
+set "ARG1=%~1"
 shift
+set "ARG2=%~1"
+if /I "!ARG1:~0,2!"=="-D" (
+    if not "!ARG2!"=="" if "!ARG2:~0,1!" neq "-" (
+        set "EXTRA_CMAKE_ARGS=!EXTRA_CMAKE_ARGS! !ARG1!=!ARG2!"
+        shift
+        goto parse_args
+    )
+)
+set "EXTRA_CMAKE_ARGS=!EXTRA_CMAKE_ARGS! "!ARG1!""
 goto parse_args
 :args_done
 

@@ -1,14 +1,14 @@
 // =====================================================================================
-//  SubHz - Full-Duplex Audio & Bass DSP Rig, Visualizer & Tuner (C++17, raylib, miniaudio)
+//  SubHz - Full-Duplex Audio & Bass DSP Rig, Visualizer & Tuner (C++17, raylib, PortAudio)
 //
-//  Audio thread (WASAPI duplex, shared mode default for mic APOs, exclusive [E] toggle):
+//  Audio thread (IAudioBackend duplex: ASIO / WASAPI / CoreAudio / JACK / ALSA):
 //    IN (1+2 / 1 / 2) -> Pre-Trim IN Meter -> Trim -> [DcBlocker: HPF 10 Hz]
 //                                                        |  (DC-blocked, pre-FX) -> dryBuffer -> Tuner
 //                                                        v
 //                                      [Reorderable Rack: GATE <-> COMP <-> OD (4x OS) <-> EQ <-> CAB]
 //                                                        v
 //                                                  Soft-knee tanh limiter
-//                                                        | -> wetBuffer (48 kHz) + lowWetBuffer (12 kHz, 2.93 Hz bins)
+//                                                        | -> wetBuffer (fs) + lowWetBuffer (~12 kHz)
 //                                                        v
 //                                                  Mute ramp -> OUT (dual mono L/R)
 //
