@@ -17,30 +17,6 @@
 //       SoftKneeLimit + NaN/Inf safety, LockFreeHistoryBuffer stress test, and subhz.cfg I/O.
 // =====================================================================================
 
-#if defined(_WIN32)
-    #define WIN32_LEAN_AND_MEAN
-    #ifndef NOMINMAX
-        #define NOMINMAX
-    #endif
-#endif
-
-#define MA_NO_DECODING
-#define MA_NO_ENCODING
-#define MA_NO_GENERATION
-#define MA_NO_RESOURCE_MANAGER
-#define MA_NO_NODE_GRAPH
-#define MA_NO_ENGINE
-#define MA_API static
-#define MINIAUDIO_IMPLEMENTATION
-#if defined(__GNUC__)
-    #pragma GCC diagnostic push
-    #pragma GCC diagnostic ignored "-Wunused-function"
-#endif
-#include "miniaudio.h"
-#if defined(__GNUC__)
-    #pragma GCC diagnostic pop
-#endif
-
 #include "subhz_config.h"
 #include "subhz_dsp.h"
 #include "subhz_tuner.h"

@@ -22,7 +22,7 @@ if defined UCRT_BIN set "PATH=%UCRT_BIN%;%PATH%"
 
 if /I "%~1"=="test" (
     echo Building and running offline verification suite ^(tests.cpp^)...
-    g++ -std=c++17 -O3 -Wall -Wextra tests.cpp -o subhz_tests.exe ^
+    g++ -std=c++17 -O3 -Wall -Wextra tests.cpp subhz_miniaudio_backend.cpp -o subhz_tests.exe ^
       -static-libgcc -static-libstdc++ ^
       -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic ^
       -lwinmm
@@ -39,7 +39,7 @@ if /I "%~1"=="test" (
 )
 
 echo Building SubHz...
-g++ -std=c++17 -O3 -Wall -Wextra main.cpp -o SubHz.exe ^
+g++ -std=c++17 -O3 -Wall -Wextra main.cpp subhz_miniaudio_backend.cpp -o SubHz.exe ^
   -static-libgcc -static-libstdc++ ^
   -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic ^
   -lraylib -lopengl32 -lgdi32 -lwinmm

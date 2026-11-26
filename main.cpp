@@ -15,44 +15,9 @@
 //  UI thread (raylib, VSync / 180 FPS, resizable HighDPI): AmpliTube-style studio rig layout.
 // =====================================================================================
 
-#if defined(_WIN32)
-    #define WIN32_LEAN_AND_MEAN
-    #ifndef NOMINMAX
-        #define NOMINMAX
-    #endif
-    #define Rectangle   Win32_Rectangle
-    #define CloseWindow Win32_CloseWindow
-    #define ShowCursor  Win32_ShowCursor
-#endif
-
-#define MA_NO_DECODING
-#define MA_NO_ENCODING
-#define MA_NO_GENERATION
-#define MA_NO_RESOURCE_MANAGER
-#define MA_NO_NODE_GRAPH
-#define MA_NO_ENGINE
-#define MA_API static
-#define MINIAUDIO_IMPLEMENTATION
-#if defined(__GNUC__)
-    #pragma GCC diagnostic push
-    #pragma GCC diagnostic ignored "-Wunused-function"
-#endif
-#include "miniaudio.h"
-#if defined(__GNUC__)
-    #pragma GCC diagnostic pop
-#endif
-
-#if defined(_WIN32)
-    #undef Rectangle
-    #undef CloseWindow
-    #undef ShowCursor
-    #undef DrawText
-    #undef DrawTextEx
-    #undef LoadImage
-    #undef PlaySound
-#endif
-
+#define AudioCallback Raylib_AudioCallback
 #include "raylib.h"
+#undef AudioCallback
 
 // Compatibility fallback for Raylib < 5.0 (where IsKeyPressedRepeat was introduced)
 #if !defined(RAYLIB_VERSION_MAJOR) || (RAYLIB_VERSION_MAJOR < 5)
@@ -63,6 +28,8 @@ static inline bool IsKeyPressedRepeat(int) { return false; }
 #include "subhz_dsp.h"
 #include "subhz_tuner.h"
 #include "subhz_audio.h"
+
+#include <cmath>
 
 namespace ui_col {
 const Color kBackground  = { 0x10, 0x10, 0x12, 0xFF };

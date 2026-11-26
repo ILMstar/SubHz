@@ -1,34 +1,32 @@
 // =====================================================================================
-//  subhz_audio.h - WASAPI Full-Duplex AudioEngine, Device Enumeration & Loss Recovery
+//  subhz_audio.h - Full-Duplex AudioEngine over IAudioBackend & Lock-Free DSP Routing
 // =====================================================================================
 #pragma once
 
+#include "subhz_backend.h"
 #include "subhz_dsp.h"
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 enum class InputSelect : int { In1 = 0, In2 = 1, Sum = 2 };
 
 struct LatencyInfo {
-    ma_uint32 periodFrames = 0;
-    ma_uint32 periods      = 0;
-    ma_uint32 sampleRate   = 0;
-    float     periodMs     = 0.0f;
-    float     roundTripMs  = 0.0f;   // estimate: capture period + playback buffer
-};
-
-struct EndpointEntry {
-    ma_device_id id{};
-    char         name[MA_MAX_DEVICE_NAME_LENGTH + 1]{};
-    bool         isDefault = false;
+    uint32_t periodFrames = 0;
+    uint32_t periods      = 1;
+    uint32_t sampleRate   = 0;
+    float    periodMs     = 0.0f;
+    float    roundTripMs  = 0.0f;
 };
 
 class AudioEngine {
 public:
     using History = LockFreeHistoryBuffer<cfg::kFftSize>;
 
-    AudioEngine() {
+    explicit AudioEngine(std::unique_ptr<IAudioBackend> backend = CreateDefaultAudioBackend())
+        : backend_(backend ? std::move(backend) : CreateDefaultAudioBackend()) {
         // Chain is built once before the device starts:
         // Fixed input stage: [DcBlocker 10Hz] -> dry tap
         // Dynamic reorderable rack: [NoiseGate, Compressor, Overdrive, 3BandEQ, CabSim]
@@ -59,40 +57,24 @@ public:
     AudioEngine(const AudioEngine&)            = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // Opens WASAPI full duplex: shared mode first by default (preserves mic-array APOs),
+    // Opens full-duplex stream: shared mode first by default (preserves mic-array APOs),
     // exclusive mode as fallback (or primary when preferExclusive == true).
     bool Start(bool preferExclusive = false) {
         if (running_) return true;
-        deviceLost_.store(false, std::memory_order_relaxed);
-        stopping_.store(false, std::memory_order_relaxed);
+        simulatedDeviceLost_.store(false, std::memory_order_relaxed);
+        RefreshDeviceLists(preferExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
 
-#if defined(_WIN32)
-        const ma_backend backends[] = { ma_backend_wasapi };
-        if (ma_context_init(backends, 1, nullptr, &context_) != MA_SUCCESS) {
-            SetNotice("FAILED TO INITIALIZE WASAPI CONTEXT", true);
-            return false;
-        }
-#else
-        if (ma_context_init(nullptr, 0, nullptr, &context_) != MA_SUCCESS) {
-            SetNotice("FAILED TO INITIALIZE AUDIO CONTEXT", true);
-            return false;
-        }
-#endif
-        contextOk_ = true;
-        EnumerateEndpoints();
+        const HostApiKind first  = preferExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared;
+        const HostApiKind second = preferExclusive ? HostApiKind::WasapiShared    : HostApiKind::WasapiExclusive;
 
-        const ma_share_mode first  = preferExclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
-        const ma_share_mode second = preferExclusive ? ma_share_mode_shared    : ma_share_mode_exclusive;
         if (TryStart(first)) {
-            exclusive_ = (first == ma_share_mode_exclusive);
+            exclusive_ = (first == HostApiKind::WasapiExclusive);
         } else if (TryStart(second)) {
-            exclusive_ = (second == ma_share_mode_exclusive);
+            exclusive_ = (second == HostApiKind::WasapiExclusive);
             if (preferExclusive && !exclusive_) {
                 SetNotice("EXCLUSIVE MODE BUSY/UNSUPPORTED - FALLBACK TO WASAPI SHARED", true);
             }
         } else {
-            ma_context_uninit(&context_);
-            contextOk_ = false;
             SetNotice("NO DUPLEX AUDIO ENDPOINT AVAILABLE", true);
             return false;
         }
@@ -112,7 +94,6 @@ public:
                       false);
             return true;
         }
-        // Start() already set the fallback warning notice
         return false;
     }
 
@@ -120,28 +101,19 @@ public:
     bool CycleCaptureDevice() {
         const bool keepExclusive = exclusive_;
         Stop();
-        // Briefly init context to refresh device list if needed
-#if defined(_WIN32)
-        const ma_backend backends[] = { ma_backend_wasapi };
-        if (ma_context_init(backends, 1, nullptr, &context_) == MA_SUCCESS) {
-            contextOk_ = true;
-            EnumerateEndpoints();
-            ma_context_uninit(&context_);
-            contextOk_ = false;
-        }
-#endif
-        if (captureEndpoints_.empty()) {
+        RefreshDeviceLists(keepExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
+        if (captureDevices_.empty()) {
             selectedCaptureIdx_ = -1;
         } else {
             selectedCaptureIdx_ += 1;
-            if (selectedCaptureIdx_ >= static_cast<int>(captureEndpoints_.size())) {
+            if (selectedCaptureIdx_ >= static_cast<int>(captureDevices_.size())) {
                 selectedCaptureIdx_ = -1;
             }
         }
         const bool ok = Start(keepExclusive);
         if (ok) {
             char msg[160]{};
-            std::snprintf(msg, sizeof(msg), "INPUT DEVICE [D]: %.110s", captureName_);
+            std::snprintf(msg, sizeof(msg), "INPUT DEVICE [D]: %.110s", CaptureName());
             SetNotice(msg, false);
         }
         return ok;
@@ -151,46 +123,31 @@ public:
     bool CyclePlaybackDevice() {
         const bool keepExclusive = exclusive_;
         Stop();
-#if defined(_WIN32)
-        const ma_backend backends[] = { ma_backend_wasapi };
-        if (ma_context_init(backends, 1, nullptr, &context_) == MA_SUCCESS) {
-            contextOk_ = true;
-            EnumerateEndpoints();
-            ma_context_uninit(&context_);
-            contextOk_ = false;
-        }
-#endif
-        if (playbackEndpoints_.empty()) {
+        RefreshDeviceLists(keepExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
+        if (playbackDevices_.empty()) {
             selectedPlaybackIdx_ = -1;
         } else {
             selectedPlaybackIdx_ += 1;
-            if (selectedPlaybackIdx_ >= static_cast<int>(playbackEndpoints_.size())) {
+            if (selectedPlaybackIdx_ >= static_cast<int>(playbackDevices_.size())) {
                 selectedPlaybackIdx_ = -1;
             }
         }
         const bool ok = Start(keepExclusive);
         if (ok) {
             char msg[160]{};
-            std::snprintf(msg, sizeof(msg), "OUTPUT DEVICE [F2]: %.110s", playbackName_);
+            std::snprintf(msg, sizeof(msg), "OUTPUT DEVICE [F2]: %.110s", PlaybackName());
             SetNotice(msg, false);
         }
         return ok;
     }
 
     void Stop() noexcept {
-        stopping_.store(true, std::memory_order_relaxed);
-        if (running_) {
-            ma_device_uninit(&device_);   // joins the audio thread
-            running_ = false;
-        }
-        if (contextOk_) {
-            ma_context_uninit(&context_);
-            contextOk_ = false;
-        }
+        if (backend_) backend_->stop();
+        running_ = false;
     }
 
-    // Real-time processing. Called from the miniaudio callback; public for offline tests.
-    void ProcessInterleaved(float* output, const float* input, ma_uint32 frameCount) noexcept {
+    // Real-time processing. Called from the backend AudioCallback; public for offline tests.
+    void ProcessInterleaved(float* output, const float* input, uint32_t frameCount) noexcept {
         ScopedDenormalGuard denormalGuard;
         callbackCount_.fetch_add(1, std::memory_order_relaxed);
 
@@ -205,13 +162,13 @@ public:
         bool  limited    = false;
         bool  adcClipped = false;
 
-        ma_uint32 done = 0;
+        uint32_t done = 0;
         while (done < frameCount) {
-            const ma_uint32 n = std::min<ma_uint32>(frameCount - done, kScratchFrames);
+            const uint32_t n = std::min<uint32_t>(frameCount - done, kScratchFrames);
             size_t lowCount = 0;
 
-            for (ma_uint32 i = 0; i < n; ++i) {
-                const ma_uint32 frame = done + i;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t frame = done + i;
 
                 float rawX = 0.0f;
                 if (input != nullptr) {
@@ -549,9 +506,9 @@ public:
     }
 
     // ---- Telemetry (UI thread consumes and resets) ----------------------------------
-    float ConsumeInputPeak() noexcept   { return inputPeak_.exchange(0.0f, std::memory_order_relaxed); }
-    float ConsumeOutputPeak() noexcept  { return outputPeak_.exchange(0.0f, std::memory_order_relaxed); }
-    bool  ConsumeLimitEvent() noexcept  { return limitEvent_.exchange(false, std::memory_order_relaxed); }
+    float ConsumeInputPeak() noexcept    { return inputPeak_.exchange(0.0f, std::memory_order_relaxed); }
+    float ConsumeOutputPeak() noexcept   { return outputPeak_.exchange(0.0f, std::memory_order_relaxed); }
+    bool  ConsumeLimitEvent() noexcept   { return limitEvent_.exchange(false, std::memory_order_relaxed); }
     bool  ConsumeAdcClipEvent() noexcept { return adcClipEvent_.exchange(false, std::memory_order_relaxed); }
 
     const History& DryTap() const noexcept    { return dryBuffer_; }
@@ -559,9 +516,12 @@ public:
     const History& LowWetTap() const noexcept { return lowWetBuffer_; }
 
     // ---- Device info & loss / fallback notifications --------------------------------
-    bool        Running() const noexcept   { return running_; }
+    bool        Running() const noexcept   { return running_ && backend_ && backend_->isRunning(); }
     bool        Exclusive() const noexcept { return exclusive_; }
-    bool        DeviceLost() const noexcept { return deviceLost_.load(std::memory_order_relaxed); }
+    bool        DeviceLost() const noexcept {
+        return simulatedDeviceLost_.load(std::memory_order_relaxed) ||
+               (backend_ && backend_->isDeviceLost());
+    }
     float       SampleRate() const noexcept { return sampleRate_; }
     float       LowBandSampleRate() const noexcept {
         return sampleRate_ / static_cast<float>(lowDecimFactor_);
@@ -582,18 +542,22 @@ public:
             node->prepare(sampleRate, maxBlockSize);
         }
     }
+
     LatencyInfo Latency() const noexcept      { return latency_; }
-    const char* CaptureName() const noexcept  { return captureName_; }
-    const char* PlaybackName() const noexcept { return playbackName_; }
+    AudioStreamMetrics StreamMetrics() const { return metrics_; }
+    uint64_t    XrunCount() const noexcept    { return backend_ ? backend_->xrunCount() : 0; }
+    void        ResetXrunCount() noexcept     { if (backend_) backend_->resetXrunCount(); }
+    const char* CaptureName() const noexcept  { return metrics_.inputDeviceName.c_str(); }
+    const char* PlaybackName() const noexcept { return metrics_.outputDeviceName.c_str(); }
 
     // Poll on UI thread to detect rerouted devices or consume status notices
     bool ConsumeNotice(char* outBuf, size_t outSize, bool& outIsWarning) noexcept {
-        if (deviceRerouted_.exchange(false, std::memory_order_relaxed) && running_) {
-            ma_device_get_name(&device_, ma_device_type_capture, captureName_,
-                               sizeof(captureName_), nullptr);
-            ma_device_get_name(&device_, ma_device_type_playback, playbackName_,
-                               sizeof(playbackName_), nullptr);
-            SetNotice("AUDIO ENDPOINT REROUTED BY WINDOWS", false);
+        if (backend_ && backend_->consumeDeviceRerouted() && running_) {
+            metrics_ = backend_->metrics();
+            SetNotice("AUDIO ENDPOINT REROUTED BY OS", false);
+        }
+        if (backend_ && backend_->isDeviceLost() && !deviceLostNotified_.exchange(true, std::memory_order_relaxed)) {
+            SetNotice("AUDIO DEVICE LOST - PRESS [E] OR [D] TO RECONNECT", true);
         }
         if (!hasNotice_.exchange(false, std::memory_order_acquire)) return false;
         if (outBuf && outSize > 0) {
@@ -605,12 +569,12 @@ public:
 
     // Simulate device-loss notification in offline tests
     void SimulateDeviceLossForTest() noexcept {
-        deviceLost_.store(true, std::memory_order_relaxed);
+        simulatedDeviceLost_.store(true, std::memory_order_relaxed);
         SetNotice("AUDIO DEVICE LOST - PRESS [E] OR [D] TO RECONNECT", true);
     }
 
 private:
-    static constexpr ma_uint32 kScratchFrames = 512;
+    static constexpr uint32_t kScratchFrames = 512;
 
     static constexpr uint32_t PackOrder(const std::array<int, cfg::kNumDspSlots>& ord) noexcept {
         uint32_t p = 0;
@@ -630,28 +594,6 @@ private:
         };
     }
 
-    static void DataCallback(ma_device* device, void* output, const void* input,
-                             ma_uint32 frameCount) {
-        static_cast<AudioEngine*>(device->pUserData)
-            ->ProcessInterleaved(static_cast<float*>(output),
-                                 static_cast<const float*>(input), frameCount);
-    }
-
-    static void NotificationCallback(const ma_device_notification* pNotification) {
-        if (pNotification == nullptr || pNotification->pDevice == nullptr) return;
-        auto* self = static_cast<AudioEngine*>(pNotification->pDevice->pUserData);
-        if (self == nullptr) return;
-
-        if (pNotification->type == ma_device_notification_type_stopped) {
-            if (!self->stopping_.load(std::memory_order_relaxed)) {
-                self->deviceLost_.store(true, std::memory_order_relaxed);
-                self->SetNotice("AUDIO DEVICE LOST - PRESS [E] OR [D] TO RECONNECT", true);
-            }
-        } else if (pNotification->type == ma_device_notification_type_rerouted) {
-            self->deviceRerouted_.store(true, std::memory_order_relaxed);
-        }
-    }
-
     static void AtomicMax(std::atomic<float>& target, float value) noexcept {
         float current = target.load(std::memory_order_relaxed);
         while (value > current &&
@@ -665,88 +607,51 @@ private:
         hasNotice_.store(true, std::memory_order_release);
     }
 
-    void SetSampleRate(float sampleRate) noexcept {
-        PrepareDsp(static_cast<double>(sampleRate), maxBlockSize_);
-    }
-
-    void EnumerateEndpoints() noexcept {
-        captureEndpoints_.clear();
-        playbackEndpoints_.clear();
-        if (!contextOk_) return;
-
-        ma_device_info* pPlaybackInfos = nullptr;
-        ma_uint32       playbackCount  = 0;
-        ma_device_info* pCaptureInfos  = nullptr;
-        ma_uint32       captureCount   = 0;
-        if (ma_context_get_devices(&context_, &pPlaybackInfos, &playbackCount,
-                                   &pCaptureInfos, &captureCount) != MA_SUCCESS) {
-            return;
-        }
-        for (ma_uint32 i = 0; i < captureCount; ++i) {
-            EndpointEntry e{};
-            e.id = pCaptureInfos[i].id;
-            std::snprintf(e.name, sizeof(e.name), "%s", pCaptureInfos[i].name);
-            e.isDefault = (pCaptureInfos[i].isDefault != 0);
-            captureEndpoints_.push_back(e);
-        }
-        for (ma_uint32 i = 0; i < playbackCount; ++i) {
-            EndpointEntry e{};
-            e.id = pPlaybackInfos[i].id;
-            std::snprintf(e.name, sizeof(e.name), "%s", pPlaybackInfos[i].name);
-            e.isDefault = (pPlaybackInfos[i].isDefault != 0);
-            playbackEndpoints_.push_back(e);
+    void RefreshDeviceLists(HostApiKind api) {
+        captureDevices_.clear();
+        playbackDevices_.clear();
+        if (!backend_) return;
+        for (const auto& d : backend_->enumerateDevices(api)) {
+            if (d.maxInputChannels > 0)  captureDevices_.push_back(d);
+            if (d.maxOutputChannels > 0) playbackDevices_.push_back(d);
         }
     }
 
-    bool TryStart(ma_share_mode shareMode) {
-        ma_device_config config         = ma_device_config_init(ma_device_type_duplex);
-        config.capture.format           = ma_format_f32;
-        config.capture.channels         = cfg::kChannelsIn;
-        config.capture.shareMode        = shareMode;
-        if (selectedCaptureIdx_ >= 0 &&
-            selectedCaptureIdx_ < static_cast<int>(captureEndpoints_.size())) {
-            config.capture.pDeviceID = &captureEndpoints_[selectedCaptureIdx_].id;
+    bool TryStart(HostApiKind api) {
+        if (!backend_) return false;
+        AudioStreamConfig cfgStream;
+        cfgStream.hostApi        = api;
+        cfgStream.sampleRate     = static_cast<double>(cfg::kSampleRate);
+        cfgStream.bufferFrames   = cfg::kPeriodFrames;
+        cfgStream.inputChannels  = cfg::kChannelsIn;
+        cfgStream.outputChannels = cfg::kChannelsOut;
+        if (selectedCaptureIdx_ >= 0 && selectedCaptureIdx_ < static_cast<int>(captureDevices_.size())) {
+            cfgStream.inputDeviceName = captureDevices_[selectedCaptureIdx_].name;
         }
-        config.playback.format          = ma_format_f32;
-        config.playback.channels        = cfg::kChannelsOut;
-        config.playback.shareMode       = shareMode;
-        if (selectedPlaybackIdx_ >= 0 &&
-            selectedPlaybackIdx_ < static_cast<int>(playbackEndpoints_.size())) {
-            config.playback.pDeviceID = &playbackEndpoints_[selectedPlaybackIdx_].id;
+        if (selectedPlaybackIdx_ >= 0 && selectedPlaybackIdx_ < static_cast<int>(playbackDevices_.size())) {
+            cfgStream.outputDeviceName = playbackDevices_[selectedPlaybackIdx_].name;
         }
-        config.sampleRate               = cfg::kSampleRate;
-        config.periodSizeInFrames       = cfg::kPeriodFrames;
-        config.periods                  = cfg::kPeriods;
-        config.performanceProfile       = ma_performance_profile_low_latency;
-        config.wasapi.usage             = ma_wasapi_usage_pro_audio;
-        config.wasapi.noAutoConvertSRC  = (shareMode == ma_share_mode_exclusive) ? MA_TRUE : MA_FALSE;
-        config.dataCallback             = DataCallback;
-        config.notificationCallback     = NotificationCallback;
-        config.pUserData                = this;
 
-        if (ma_device_init(&context_, &config, &device_) != MA_SUCCESS) return false;
-        PrepareDsp(static_cast<double>(device_.sampleRate),
-                   device_.playback.internalPeriodSizeInFrames);   // before the thread runs
-        if (ma_device_start(&device_) != MA_SUCCESS) {
-            ma_device_uninit(&device_);
+        if (!backend_->openStream(cfgStream, [this](const float* in, float* out, uint32_t frames, double) {
+                ProcessInterleaved(out, in, frames);
+            })) {
             return false;
         }
-
-        ma_device_get_name(&device_, ma_device_type_capture, captureName_,
-                           sizeof(captureName_), nullptr);
-        ma_device_get_name(&device_, ma_device_type_playback, playbackName_,
-                           sizeof(playbackName_), nullptr);
-
-        const auto& cap = device_.capture;
-        const auto& pb  = device_.playback;
-        latency_.periodFrames = pb.internalPeriodSizeInFrames;
-        latency_.periods      = pb.internalPeriods;
-        latency_.sampleRate   = pb.internalSampleRate;
-        if (pb.internalSampleRate > 0 && cap.internalSampleRate > 0) {
-            latency_.periodMs    = 1000.0f * pb.internalPeriodSizeInFrames / pb.internalSampleRate;
-            latency_.roundTripMs = latency_.periodMs * pb.internalPeriods +
-                                   1000.0f * cap.internalPeriodSizeInFrames / cap.internalSampleRate;
+        metrics_ = backend_->metrics();
+        PrepareDsp(metrics_.sampleRate, std::max<uint32_t>(metrics_.bufferFrames, 512));
+        if (!backend_->start()) {
+            backend_->stop();
+            return false;
         }
+        deviceLostNotified_.store(false, std::memory_order_relaxed);
+
+        latency_.periodFrames = metrics_.bufferFrames;
+        latency_.periods      = 1;
+        latency_.sampleRate   = static_cast<uint32_t>(std::lround(metrics_.sampleRate));
+        latency_.periodMs     = (metrics_.sampleRate > 0.0)
+                              ? static_cast<float>(1000.0 * metrics_.bufferFrames / metrics_.sampleRate)
+                              : 0.0f;
+        latency_.roundTripMs  = static_cast<float>(metrics_.roundTripLatencyMs);
         return true;
     }
 
@@ -761,9 +666,9 @@ private:
     std::array<IDspNode*, cfg::kNumDspSlots>   rackNodes_{};
     std::atomic<uint32_t>                      packedOrder_{PackOrder(kDefaultChainOrder)};
 
-    History dryBuffer_;      // Pre-FX tap  -> tuner (48 kHz)
-    History wetBuffer_;      // Post-FX tap -> triggered scope + high-band spectrum (48 kHz)
-    History lowWetBuffer_;   // 4x-decimated post-FX tap -> 2.93 Hz low-band spectrum (12 kHz)
+    History dryBuffer_;      // Pre-FX tap  -> tuner
+    History wetBuffer_;      // Post-FX tap -> triggered scope + high-band spectrum
+    History lowWetBuffer_;   // Dynamic-decimated post-FX tap -> ~2.93 Hz low-band spectrum
 
     // Audio-thread-only state
     std::array<float, kScratchFrames> dryScratch_{};
@@ -792,22 +697,18 @@ private:
     bool                  presetModified_ = false;
     char                  customPresetName_[64]{};
 
-    // Device & endpoint state
-    ma_context                 context_{};
-    ma_device                  device_{};
-    bool                       contextOk_           = false;
-    bool                       running_             = false;
-    bool                       exclusive_           = false;
-    std::atomic<bool>          stopping_{false};
-    std::atomic<bool>          deviceLost_{false};
-    std::atomic<bool>          deviceRerouted_{false};
-    std::vector<EndpointEntry> captureEndpoints_;
-    std::vector<EndpointEntry> playbackEndpoints_;
-    int                        selectedCaptureIdx_  = -1;
-    int                        selectedPlaybackIdx_ = -1;
-    LatencyInfo                latency_{};
-    char                       captureName_[MA_MAX_DEVICE_NAME_LENGTH + 1]  = "none";
-    char                       playbackName_[MA_MAX_DEVICE_NAME_LENGTH + 1] = "none";
+    // Audio backend & endpoint state
+    std::unique_ptr<IAudioBackend> backend_;
+    bool                           running_             = false;
+    bool                           exclusive_           = false;
+    std::atomic<bool>              simulatedDeviceLost_{false};
+    std::atomic<bool>              deviceLostNotified_{false};
+    std::vector<AudioDeviceInfo>   captureDevices_;
+    std::vector<AudioDeviceInfo>   playbackDevices_;
+    int                            selectedCaptureIdx_  = -1;
+    int                            selectedPlaybackIdx_ = -1;
+    AudioStreamMetrics             metrics_{};
+    LatencyInfo                    latency_{};
 
     // Status notice banner (mode fallback / device change)
     std::atomic<bool> hasNotice_{false};
