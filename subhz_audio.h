@@ -53,7 +53,7 @@ public:
         dspChain_.push_back(std::move(eq));
         dspChain_.push_back(std::move(cab));
         ApplyPreset(0);
-        SetSampleRate(static_cast<float>(cfg::kSampleRate));
+        PrepareDsp(static_cast<double>(cfg::kSampleRate), cfg::kPeriodFrames);
     }
     ~AudioEngine() { Stop(); }
     AudioEngine(const AudioEngine&)            = delete;
@@ -238,14 +238,14 @@ public:
                 const float y  = SoftKneeLimit(x, limited);
                 wetScratch_[i] = y;                               // Post-FX tap (pre-mute)
 
-                // 2-stage anti-aliasing LPF (~1.8 kHz) + 4x decimation for 2.93 Hz low-band FFT
+                // 2-stage anti-aliasing LPF + dynamic decimation (~12 kHz low-band FFT)
                 lowAa1_ += lowAaCoeff_ * (y - lowAa1_);
                 lowAa2_ += lowAaCoeff_ * (lowAa1_ - lowAa2_);
                 if (!std::isfinite(lowAa1_) || !std::isfinite(lowAa2_)) {
                     lowAa1_ = 0.0f;
                     lowAa2_ = 0.0f;
                 }
-                if (++lowDecimPhase_ >= cfg::kLowBandDecim) {
+                if (++lowDecimPhase_ >= lowDecimFactor_) {
                     lowDecimPhase_ = 0;
                     lowWetScratch_[lowCount++] = lowAa2_;
                 }
@@ -564,7 +564,23 @@ public:
     bool        DeviceLost() const noexcept { return deviceLost_.load(std::memory_order_relaxed); }
     float       SampleRate() const noexcept { return sampleRate_; }
     float       LowBandSampleRate() const noexcept {
-        return sampleRate_ / static_cast<float>(cfg::kLowBandDecim);
+        return sampleRate_ / static_cast<float>(lowDecimFactor_);
+    }
+
+    void PrepareDsp(double sampleRate, uint32_t maxBlockSize) noexcept {
+        if (sampleRate <= 0.0) return;
+        sampleRate_     = static_cast<float>(sampleRate);
+        maxBlockSize_   = maxBlockSize;
+        muteCoeff_      = OnePoleCoeff(cfg::kMuteRampMs, sampleRate_);
+        lowDecimFactor_ = std::max<size_t>(
+            1, static_cast<size_t>(std::lround(sampleRate / 12000.0)));
+        const double lowRate = sampleRate / static_cast<double>(lowDecimFactor_);
+        lowAaCoeff_     = static_cast<float>(
+            1.0 - std::exp(-2.0 * cfg::kPi * (0.30 * lowRate) / sampleRate));
+        lowDecimPhase_  = 0;
+        for (const auto& node : dspChain_) {
+            node->prepare(sampleRate, maxBlockSize);
+        }
     }
     LatencyInfo Latency() const noexcept      { return latency_; }
     const char* CaptureName() const noexcept  { return captureName_; }
@@ -650,11 +666,7 @@ private:
     }
 
     void SetSampleRate(float sampleRate) noexcept {
-        sampleRate_ = sampleRate;
-        muteCoeff_  = OnePoleCoeff(cfg::kMuteRampMs, sampleRate);
-        // Anti-aliasing cutoff at ~1800 Hz before 4x decimation (Nyquist of 12 kHz = 6 kHz)
-        lowAaCoeff_ = static_cast<float>(
-            1.0 - std::exp(-2.0 * cfg::kPi * 1800.0 / static_cast<double>(sampleRate)));
+        PrepareDsp(static_cast<double>(sampleRate), maxBlockSize_);
     }
 
     void EnumerateEndpoints() noexcept {
@@ -713,7 +725,8 @@ private:
         config.pUserData                = this;
 
         if (ma_device_init(&context_, &config, &device_) != MA_SUCCESS) return false;
-        SetSampleRate(static_cast<float>(device_.sampleRate));   // before the thread runs
+        PrepareDsp(static_cast<double>(device_.sampleRate),
+                   device_.playback.internalPeriodSizeInFrames);   // before the thread runs
         if (ma_device_start(&device_) != MA_SUCCESS) {
             ma_device_uninit(&device_);
             return false;
@@ -756,13 +769,15 @@ private:
     std::array<float, kScratchFrames> dryScratch_{};
     std::array<float, kScratchFrames> wetScratch_{};
     std::array<float, kScratchFrames> lowWetScratch_{};
-    float  sampleRate_    = static_cast<float>(cfg::kSampleRate);
-    float  muteCoeff_     = 1.0f;
-    float  muteGain_      = 0.0f;
-    float  lowAaCoeff_    = 0.2f;
-    float  lowAa1_        = 0.0f;
-    float  lowAa2_        = 0.0f;
-    size_t lowDecimPhase_ = 0;
+    float    sampleRate_     = static_cast<float>(cfg::kSampleRate);
+    uint32_t maxBlockSize_   = cfg::kPeriodFrames;
+    float    muteCoeff_      = 1.0f;
+    float    muteGain_       = 0.0f;
+    float    lowAaCoeff_     = 0.2f;
+    float    lowAa1_         = 0.0f;
+    float    lowAa2_         = 0.0f;
+    size_t   lowDecimFactor_ = cfg::kLowBandDecim;
+    size_t   lowDecimPhase_  = 0;
 
     // Cross-thread controls & telemetry
     std::atomic<int>      inputSelect_{static_cast<int>(InputSelect::Sum)};

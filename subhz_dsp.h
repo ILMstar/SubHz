@@ -4,6 +4,7 @@
 #pragma once
 
 #include "subhz_config.h"
+#include <cstdint>
 
 // -------------------------------------------------------------------------------------
 //  DSP node interface
@@ -11,6 +12,7 @@
 class IDspNode {
 public:
     virtual ~IDspNode() = default;
+    virtual void  prepare(double sampleRate, uint32_t maxBlockSize) noexcept = 0;
     virtual float process(float sample, float sampleRate) noexcept = 0;
 };
 
@@ -20,11 +22,16 @@ public:
 // -------------------------------------------------------------------------------------
 class DcBlockerNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        cachedRate_ = static_cast<float>(sampleRate);
+        hpR_ = std::exp(-2.0 * cfg::kPi * cfg::kDcBlockHz / sampleRate);
+        if (!std::isfinite(hpX1_)) hpX1_ = 0.0;
+        if (!std::isfinite(hpY1_)) hpY1_ = 0.0;
+    }
+
     float process(float sample, float sampleRate) noexcept override {
-        if (sampleRate != cachedRate_) {
-            cachedRate_ = sampleRate;
-            hpR_ = std::exp(-2.0 * cfg::kPi * cfg::kDcBlockHz / sampleRate);
-        }
+        if (sampleRate != cachedRate_) prepare(sampleRate, 512);
         const double x  = std::isfinite(sample) ? static_cast<double>(sample) : 0.0;
         const double hp = x - hpX1_ + hpR_ * hpY1_;
         hpX1_    = x;
@@ -47,8 +54,13 @@ private:
 // -------------------------------------------------------------------------------------
 class EnvelopeNoiseGateNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        UpdateCoefficients(static_cast<float>(sampleRate));
+    }
+
     float process(float sample, float sampleRate) noexcept override {
-        if (sampleRate != cachedRate_) UpdateCoefficients(sampleRate);
+        if (sampleRate != cachedRate_) prepare(sampleRate, 512);
 
         const float level    = std::isfinite(sample) ? std::fabs(sample) : 0.0f;
         const float envCoeff = level > envelope_ ? attackCoeff_ : releaseCoeff_;
@@ -95,27 +107,37 @@ private:
 // -------------------------------------------------------------------------------------
 //  CompressorNode: Optical-style feed-forward bass compressor (10 ms attack, 120 ms
 //  release to 37%, 4:1 ratio).
-//  - Uses a 6.67 ms (320-sample) bucketed peak bridge into a SINGLE dB-domain ballistic
-//    stage so release is genuinely 120 ms (avoiding 245 ms double-smoother lag).
+//  - Uses a 6.67 ms bucketed peak bridge (scaled with sampleRate) into a SINGLE dB-domain
+//    ballistic stage so release is genuinely 120 ms (avoiding 245 ms double-smoother lag).
 //  - Smooths thresholdDb and makeupGainDb transitions over 15 ms so preset switches
 //    never click, then caches linear gains with zero trig/pow calls at steady state.
 // -------------------------------------------------------------------------------------
 class CompressorNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        const float sr = static_cast<float>(sampleRate);
+        cachedRate_     = sr;
+        attackCoeff_    = OnePoleCoeff(cfg::kCompAttackMs, sr);
+        releaseCoeff_   = OnePoleCoeff(cfg::kCompFilterRelMs, sr);
+        paramCoeff_     = OnePoleCoeff(cfg::kParamSmoothMs, sr);
+        bucketLen_      = std::max<size_t>(
+            1, static_cast<size_t>(std::lround(sampleRate * (0.320 / 48.0) / static_cast<double>(kNumBuckets))));
+        bucketSamples_  = 0;
+        bucketMax_      = 0.0f;
+        peakRing_.fill(0.0f);
+        ringIdx_        = 0;
+        smoothThreshDb_ = thresholdDb_.load(std::memory_order_relaxed);
+        smoothMakeupDb_ = makeupGainDb_.load(std::memory_order_relaxed);
+        thresholdLin_   = DbToLin(smoothThreshDb_);
+        makeupLin_      = DbToLin(smoothMakeupDb_);
+    }
+
     float process(float sample, float sampleRate) noexcept override {
+        if (sampleRate != cachedRate_) prepare(sampleRate, 512);
+
         const float targetThreshDb = thresholdDb_.load(std::memory_order_relaxed);
         const float targetMakeupDb = makeupGainDb_.load(std::memory_order_relaxed);
-
-        if (sampleRate != cachedRate_) {
-            cachedRate_     = sampleRate;
-            attackCoeff_    = OnePoleCoeff(cfg::kCompAttackMs, sampleRate);
-            releaseCoeff_   = OnePoleCoeff(cfg::kCompFilterRelMs, sampleRate);
-            paramCoeff_     = OnePoleCoeff(cfg::kParamSmoothMs, sampleRate);
-            smoothThreshDb_ = targetThreshDb;
-            smoothMakeupDb_ = targetMakeupDb;
-            thresholdLin_   = DbToLin(smoothThreshDb_);
-            makeupLin_      = DbToLin(smoothMakeupDb_);
-        }
 
         if (smoothThreshDb_ != targetThreshDb || smoothMakeupDb_ != targetMakeupDb) {
             smoothThreshDb_ += (targetThreshDb - smoothThreshDb_) * paramCoeff_;
@@ -126,10 +148,10 @@ public:
             makeupLin_    = DbToLin(smoothMakeupDb_);
         }
 
-        // 6.67 ms sliding peak bridge (16 buckets x 20 samples = 320 samples @ 48 kHz)
+        // 6.67 ms sliding peak bridge (16 buckets scaled by sample rate)
         const float absX = std::isfinite(sample) ? std::fabs(sample) : 0.0f;
         bucketMax_ = std::max(bucketMax_, absX);
-        if (++bucketSamples_ >= kBucketLen) {
+        if (++bucketSamples_ >= bucketLen_) {
             peakRing_[ringIdx_] = bucketMax_;
             ringIdx_            = (ringIdx_ + 1) & (kNumBuckets - 1);
             bucketMax_          = 0.0f;
@@ -170,7 +192,6 @@ public:
 
 private:
     static constexpr size_t kNumBuckets = 16;
-    static constexpr size_t kBucketLen  = 20;
 
     std::atomic<float> thresholdDb_{cfg::kCompDefaultThreshDb};
     std::atomic<float> makeupGainDb_{cfg::kCompDefaultMakeupDb};
@@ -178,6 +199,7 @@ private:
 
     std::array<float, kNumBuckets> peakRing_{};
     size_t ringIdx_        = 0;
+    size_t bucketLen_      = 20;
     size_t bucketSamples_  = 0;
     float  bucketMax_      = 0.0f;
 
@@ -202,20 +224,27 @@ private:
 // -------------------------------------------------------------------------------------
 class BassOverdriveNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        const float sr       = static_cast<float>(sampleRate);
+        const int   osFactor = oversample_.load(std::memory_order_relaxed);
+        cachedRate_  = sr;
+        cachedOs_    = osFactor;
+        lpCoeff_     = static_cast<float>(
+            1.0 - std::exp(-2.0 * cfg::kPi * cfg::kOverdriveCrossHz / sampleRate));
+        dcR_         = std::exp(-2.0 * cfg::kPi * cfg::kOdDcBlockHz / sampleRate);
+        mixCoeff_    = OnePoleCoeff(cfg::kCabToggleMs, sr);
+        paramCoeff_  = OnePoleCoeff(cfg::kParamSmoothMs, sr);
+        smoothDrive_ = drive_.load(std::memory_order_relaxed);
+        driveComp_   = 1.0f / std::pow(std::max(smoothDrive_, 1.0f), 0.55f);
+        UpdateAntiAliasFilter(sr, osFactor);
+    }
+
     float process(float sample, float sampleRate) noexcept override {
         const float targetDrive = drive_.load(std::memory_order_relaxed);
         const int   osFactor    = oversample_.load(std::memory_order_relaxed);
         if (sampleRate != cachedRate_ || osFactor != cachedOs_) {
-            cachedRate_  = sampleRate;
-            cachedOs_    = osFactor;
-            lpCoeff_     = static_cast<float>(
-                1.0 - std::exp(-2.0 * cfg::kPi * cfg::kOverdriveCrossHz / sampleRate));
-            dcR_         = std::exp(-2.0 * cfg::kPi * cfg::kOdDcBlockHz / sampleRate);
-            mixCoeff_    = OnePoleCoeff(cfg::kCabToggleMs, sampleRate);
-            paramCoeff_  = OnePoleCoeff(cfg::kParamSmoothMs, sampleRate);
-            smoothDrive_ = targetDrive;
-            driveComp_   = 1.0f / std::pow(std::max(smoothDrive_, 1.0f), 0.55f);
-            UpdateAntiAliasFilter(sampleRate, osFactor);
+            prepare(sampleRate, 512);
         }
 
         if (smoothDrive_ != targetDrive) {
@@ -358,6 +387,19 @@ private:
 // -------------------------------------------------------------------------------------
 class ThreeBandEqNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        const float sr = static_cast<float>(sampleRate);
+        cachedRate_     = sr;
+        paramCoeff_     = OnePoleCoeff(cfg::kParamSmoothMs, sr);
+        smoothBassDb_   = bassDb_.load(std::memory_order_relaxed);
+        smoothMidDb_    = midDb_.load(std::memory_order_relaxed);
+        smoothTrebleDb_ = trebleDb_.load(std::memory_order_relaxed);
+        UpdateLowShelf(bands_[0],  std::min(cfg::kEqBassHz,   0.45f * sr), cfg::kEqBassQ,   smoothBassDb_,   sr);
+        UpdatePeaking(bands_[1],   std::min(cfg::kEqMidHz,    0.45f * sr), cfg::kEqMidQ,    smoothMidDb_,    sr);
+        UpdateHighShelf(bands_[2], std::min(cfg::kEqTrebleHz, 0.45f * sr), cfg::kEqTrebleQ, smoothTrebleDb_, sr);
+    }
+
     float process(float sample, float sampleRate) noexcept override {
         const float targetBass   = bassDb_.load(std::memory_order_relaxed);
         const float targetMid    = midDb_.load(std::memory_order_relaxed);
@@ -365,29 +407,22 @@ public:
         const bool  rateChanged  = (sampleRate != cachedRate_);
 
         if (rateChanged) {
-            cachedRate_     = sampleRate;
-            paramCoeff_     = OnePoleCoeff(cfg::kParamSmoothMs, sampleRate);
-            smoothBassDb_   = targetBass;
-            smoothMidDb_    = targetMid;
-            smoothTrebleDb_ = targetTreble;
-            UpdateLowShelf(bands_[0], cfg::kEqBassHz, cfg::kEqBassQ, smoothBassDb_, sampleRate);
-            UpdatePeaking(bands_[1], cfg::kEqMidHz, cfg::kEqMidQ, smoothMidDb_, sampleRate);
-            UpdateHighShelf(bands_[2], cfg::kEqTrebleHz, cfg::kEqTrebleQ, smoothTrebleDb_, sampleRate);
+            prepare(sampleRate, 512);
         } else {
             if (smoothBassDb_ != targetBass) {
                 smoothBassDb_ += (targetBass - smoothBassDb_) * paramCoeff_;
                 if (std::fabs(targetBass - smoothBassDb_) <= 1e-4f) smoothBassDb_ = targetBass;
-                UpdateLowShelf(bands_[0], cfg::kEqBassHz, cfg::kEqBassQ, smoothBassDb_, sampleRate);
+                UpdateLowShelf(bands_[0], std::min(cfg::kEqBassHz, 0.45f * sampleRate), cfg::kEqBassQ, smoothBassDb_, sampleRate);
             }
             if (smoothMidDb_ != targetMid) {
                 smoothMidDb_ += (targetMid - smoothMidDb_) * paramCoeff_;
                 if (std::fabs(targetMid - smoothMidDb_) <= 1e-4f) smoothMidDb_ = targetMid;
-                UpdatePeaking(bands_[1], cfg::kEqMidHz, cfg::kEqMidQ, smoothMidDb_, sampleRate);
+                UpdatePeaking(bands_[1], std::min(cfg::kEqMidHz, 0.45f * sampleRate), cfg::kEqMidQ, smoothMidDb_, sampleRate);
             }
             if (smoothTrebleDb_ != targetTreble) {
                 smoothTrebleDb_ += (targetTreble - smoothTrebleDb_) * paramCoeff_;
                 if (std::fabs(targetTreble - smoothTrebleDb_) <= 1e-4f) smoothTrebleDb_ = targetTreble;
-                UpdateHighShelf(bands_[2], cfg::kEqTrebleHz, cfg::kEqTrebleQ, smoothTrebleDb_, sampleRate);
+                UpdateHighShelf(bands_[2], std::min(cfg::kEqTrebleHz, 0.45f * sampleRate), cfg::kEqTrebleQ, smoothTrebleDb_, sampleRate);
             }
         }
 
@@ -501,8 +536,13 @@ private:
 // -------------------------------------------------------------------------------------
 class CabSimNode final : public IDspNode {
 public:
+    void prepare(double sampleRate, uint32_t /*maxBlockSize*/) noexcept override {
+        if (sampleRate <= 0.0) return;
+        UpdateCoefficients(static_cast<float>(sampleRate));
+    }
+
     float process(float sample, float sampleRate) noexcept override {
-        if (sampleRate != cachedRate_) UpdateCoefficients(sampleRate);
+        if (sampleRate != cachedRate_) prepare(sampleRate, 512);
 
         const double x  = std::isfinite(sample) ? static_cast<double>(sample) : 0.0;
         const double lp = b0_ * x + z1_;
@@ -520,7 +560,8 @@ public:
 private:
     void UpdateCoefficients(float sampleRate) noexcept {
         cachedRate_ = sampleRate;
-        const double w0    = 2.0 * cfg::kPi * cfg::kCabLpfHz / sampleRate;
+        const double fc    = std::min<double>(cfg::kCabLpfHz, 0.45 * static_cast<double>(sampleRate));
+        const double w0    = 2.0 * cfg::kPi * fc / sampleRate;
         const double cosw  = std::cos(w0);
         const double alpha = std::sin(w0) / (2.0 * 0.70710678118654752);
         const double a0    = 1.0 + alpha;

@@ -406,7 +406,8 @@ static void DrawAmpVisualizerCabinet(
         DrawText(tick.label, tx - 7, static_cast<int>(specBot) + 4, 11,
                  isNote ? ui_col::kNeon : GRAY);
     }
-    DrawText("BASS SPECTRUM (20 Hz - 2 kHz, 2.93 Hz low-band FFT)",
+    DrawText(TextFormat("BASS SPECTRUM (20 Hz - 2 kHz, %.2f Hz low-band FFT)",
+                        engine.LowBandSampleRate() / static_cast<float>(cfg::kFftSize)),
              static_cast<int>(padX) + 6, static_cast<int>(specTop) + 4, 10, Fade(ui_col::kNeon, 0.65f));
     DrawText("HARMONICS (2k - 10k)",
              static_cast<int>(padX + bassZoneW) + 6, static_cast<int>(specTop) + 4, 10, GRAY);
@@ -693,7 +694,9 @@ static void DrawSignalChainStage(AudioEngine& engine, int x, int y, int w, int h
                 title     = "TUBE DRIVE";
                 std::snprintf(sub1, sizeof(sub1), "%.1fx  %d%% [O]",
                               engine.Drive(), static_cast<int>(std::round(engine.Blend() * 100.0f)));
-                std::snprintf(sub2, sizeof(sub2), "OS %dx (192k)", engine.OverdriveOversample());
+                std::snprintf(sub2, sizeof(sub2), "OS %dx (%.0fk)",
+                              engine.OverdriveOversample(),
+                              engine.SampleRate() * engine.OverdriveOversample() / 1000.0f);
                 break;
             case kSlotEq:
                 bodyCol   = { 0x1E, 0x20, 0x2C, 0xFF };
@@ -1043,9 +1046,8 @@ int main() {
     std::array<BarBinSpec, cfg::kNumBars> barSpecs{};
     float cachedSpecRate = 0.0f;
 
-    auto rebuildBarSpecs = [&](float fullRate) {
+    auto rebuildBarSpecs = [&](float fullRate, float lowRate) {
         cachedSpecRate        = fullRate;
-        const float lowRate   = fullRate / static_cast<float>(cfg::kLowBandDecim);
         const float fullBinHz = fullRate / static_cast<float>(cfg::kFftSize);
         const float lowBinHz  = lowRate  / static_cast<float>(cfg::kFftSize);
         const float logMin    = std::log10(cfg::kMinFreq);
@@ -1076,7 +1078,7 @@ int main() {
             }
         }
     };
-    rebuildBarSpecs(engine->SampleRate());
+    rebuildBarSpecs(engine->SampleRate(), engine->LowBandSampleRate());
 
     size_t lastDryWrite    = 0;
     size_t lastWetWrite    = 0;
@@ -1087,7 +1089,9 @@ int main() {
         const float dt      = GetFrameTime();
         const int   screenW = std::max(GetScreenWidth(),  cfg::kMinWidth);
         const int   screenH = std::max(GetScreenHeight(), cfg::kMinHeight);
-        if (engine->SampleRate() != cachedSpecRate) rebuildBarSpecs(engine->SampleRate());
+        if (engine->SampleRate() != cachedSpecRate) {
+            rebuildBarSpecs(engine->SampleRate(), engine->LowBandSampleRate());
+        }
 
         // 1. Keyboard Controls
         auto KeyStep = [](int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); };

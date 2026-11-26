@@ -534,6 +534,78 @@ int main() {
                     dstEngine.PresetName());
     }
 
-    std::printf("\nALL 17 SUBHZ AUDIT VERIFICATION TESTS PASSED!\n");
+    // =================================================================================
+    //  TEST 18: Dynamic Sample Rate Scaling via IDspNode::prepare() (44.1 / 48 / 96 kHz)
+    // =================================================================================
+    {
+        for (double sr : { 44100.0, 96000.0 }) {
+            const float srF = static_cast<float>(sr);
+
+            // Compressor 120 ms optical release holds independent of sample rate
+            CompressorNode comp;
+            comp.SetThresholdDb(-18.0f);
+            comp.SetMakeupGainDb(0.0f);
+            comp.prepare(sr, 256);
+            const float inAmp = DbToLin(-6.0f);
+            const int warmN = static_cast<int>(sr * 0.5);
+            for (int i = 0; i < warmN; ++i) {
+                comp.process(inAmp * std::sin(static_cast<float>(2.0 * cfg::kPi * 100.0 * i / sr)), srF);
+            }
+            const float gr0 = comp.GainReductionDb();
+            int samplesTo37 = -1;
+            for (int i = 1; i <= warmN; ++i) {
+                comp.process(0.0f, srF);
+                if (samplesTo37 < 0 && comp.GainReductionDb() <= gr0 * 0.367879f) {
+                    samplesTo37 = i;
+                    break;
+                }
+            }
+            const float relMs = 1000.0f * samplesTo37 / srF;
+            assert(relMs >= 110.0f && relMs <= 130.0f);
+
+            // CabSim 4.5 kHz Butterworth cutoff (-3.01 dB) holds across sample rates
+            CabSimNode cab;
+            cab.SetCabEnabled(true);
+            cab.prepare(sr, 256);
+            float cabPeak = 0.0f;
+            for (int i = 0; i < static_cast<int>(sr * 0.5); ++i) {
+                const float y = cab.process(
+                    std::sin(static_cast<float>(2.0 * cfg::kPi * cfg::kCabLpfHz * i / sr)), srF);
+                if (i > static_cast<int>(sr * 0.25)) cabPeak = std::max(cabPeak, std::fabs(y));
+            }
+            const float cabDb = 20.0f * std::log10(cabPeak);
+            assert(cabDb > -3.4f && cabDb < -2.6f);
+
+            // ThreeBandEqNode +12 dB mid peaking at 650 Hz preserves gain accuracy across rates
+            ThreeBandEqNode eq;
+            eq.SetMidDb(12.0f);
+            eq.prepare(sr, 256);
+            float midPeak = 0.0f;
+            for (int i = 0; i < static_cast<int>(sr * 0.5); ++i) {
+                const float y = eq.process(
+                    0.2f * std::sin(static_cast<float>(2.0 * cfg::kPi * cfg::kEqMidHz * i / sr)), srF);
+                if (i > static_cast<int>(sr * 0.25)) midPeak = std::max(midPeak, std::fabs(y));
+            }
+            const float midGainDb = 20.0f * std::log10(midPeak / 0.2f);
+            assert(midGainDb > 11.6f && midGainDb < 12.4f);
+
+            // Tuner frequency mapping scales accurately with dynamic binWidth = sr / FFT_SIZE
+            const float bw = srF / static_cast<float>(cfg::kFftSize);
+            for (float targetHz : { 41.2034f, 110.0f }) {
+                std::array<float, cfg::kFftSize> sig{};
+                for (size_t i = 0; i < cfg::kFftSize; ++i) {
+                    sig[i] = 0.3f * std::sin(static_cast<float>(2.0 * cfg::kPi * targetHz * i / sr));
+                }
+                ComputeMagnitudes(sig, hann, fftBuf, mags);
+                const TunerReading r = DetectBassPitch(sig, mags, bw);
+                assert(r.active);
+                const float errCt = static_cast<float>(std::fabs(1200.0 * std::log2(r.frequencyHz / targetHz)));
+                assert(errCt < 1.5f);
+            }
+        }
+        std::printf("[PASS] 18. IDspNode::prepare() dynamic sample-rate scaling (44.1 / 96 kHz) verified\n");
+    }
+
+    std::printf("\nALL 18 SUBHZ AUDIT VERIFICATION TESTS PASSED!\n");
     return 0;
 }
