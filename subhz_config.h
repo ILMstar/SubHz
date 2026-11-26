@@ -8,7 +8,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
@@ -109,7 +111,7 @@ constexpr float  kMeterFallDbPerSec  = 24.0f;
 constexpr float  kLimitLedHoldSec    = 0.25f;
 
 constexpr double kPi                 = 3.14159265358979323846;
-constexpr const char* kConfigFile    = "subhz.cfg";
+constexpr const char* kConfigFile    = "config.json";
 constexpr const char* kPresetJsonFile = "subhz_preset.json";
 }  // namespace cfg
 
@@ -243,25 +245,100 @@ private:
     alignas(64) std::array<std::atomic<float>, kCapacity> slots_;
 };
 
+inline int ClampBufferSize(uint32_t frames) noexcept {
+    static constexpr uint32_t kAllowed[] = { 32, 64, 128, 256, 512, 1024, 2048 };
+    uint32_t best = 128;
+    uint32_t bestDiff = UINT32_MAX;
+    for (uint32_t c : kAllowed) {
+        const uint32_t d = (frames > c) ? (frames - c) : (c - frames);
+        if (d < bestDiff) {
+            bestDiff = d;
+            best     = c;
+        }
+    }
+    return static_cast<int>(best);
+}
+
+namespace detail {
+inline void WriteJsonEscaped(std::FILE* fp, const char* src) noexcept {
+    if (!fp) return;
+    std::fputc('"', fp);
+    if (src) {
+        for (size_t i = 0; src[i] != '\0'; ++i) {
+            const char c = src[i];
+            if (c == '"' || c == '\\') std::fputc('\\', fp);
+            if (static_cast<unsigned char>(c) >= 32) std::fputc(c, fp);
+        }
+    }
+    std::fputc('"', fp);
+}
+
+inline const char* FindJsonKey(const char* buf, const char* key) noexcept {
+    if (!buf || !key) return nullptr;
+    char pat[64]{};
+    std::snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* pos = std::strstr(buf, pat);
+    if (!pos) return nullptr;
+    pos = std::strchr(pos + std::strlen(pat), ':');
+    if (!pos) return nullptr;
+    ++pos;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') ++pos;
+    return pos;
+}
+
+inline void ReadJsonString(const char* buf, const char* key, char* out, size_t outCap) noexcept {
+    if (!out || outCap == 0) return;
+    const char* v = FindJsonKey(buf, key);
+    if (!v || *v != '"') return;
+    ++v;
+    size_t i = 0;
+    while (*v != '\0' && *v != '"' && i + 1 < outCap) {
+        if (*v == '\\' && *(v + 1) != '\0') ++v;
+        out[i++] = *v++;
+    }
+    out[i] = '\0';
+}
+
+inline void ReadJsonFloat(const char* buf, const char* key, float& out, float lo, float hi) noexcept {
+    if (const char* v = FindJsonKey(buf, key)) {
+        char* end = nullptr;
+        const float f = std::strtof(v, &end);
+        if (end != v && std::isfinite(f)) out = std::clamp(f, lo, hi);
+    }
+}
+
+inline void ReadJsonBool(const char* buf, const char* key, bool& out) noexcept {
+    if (const char* v = FindJsonKey(buf, key)) {
+        if (std::strncmp(v, "true", 4) == 0 || *v == '1') out = true;
+        else if (std::strncmp(v, "false", 5) == 0 || *v == '0') out = false;
+    }
+}
+}  // namespace detail
+
 // -------------------------------------------------------------------------------------
-//  AppSettings: lightweight key=value persistence (subhz.cfg)
+//  AppSettings: JSON persistence (config.json)
 // -------------------------------------------------------------------------------------
 struct AppSettings {
-    float trim          = 1.0f;
-    int   inputSelect   = 2;     // InputSelect::Sum
-    int   presetIndex   = 0;
-    bool  gateEnabled   = false;
-    bool  cabEnabled    = false;
-    bool  odBypass      = true;
-    float odDrive       = 2.0f;
-    float odBlend       = 0.0f;
-    int   odOversample  = cfg::kOdOversampleDefault;
-    float bassDb        = 0.0f;
-    float midDb         = 0.0f;
-    float trebleDb      = 0.0f;
-    float tunerGateDb   = cfg::kTunerDefaultGateDb;
-    bool  vsync         = true;
-    bool  exclusive     = false;
+    char     hostApi[32]      = "auto";
+    char     inputDevice[128] = "";
+    char     outputDevice[128] = "";
+    uint32_t sampleRate       = 0;                   // 0 = negotiate device native default
+    uint32_t bufferSize       = cfg::kPeriodFrames;
+    float    trim             = 1.0f;
+    int      inputSelect      = 2;                   // InputSelect::Sum
+    int      presetIndex      = 0;
+    bool     gateEnabled      = false;
+    bool     cabEnabled       = false;
+    bool     odBypass         = true;
+    float    odDrive          = 2.0f;
+    float    odBlend          = 0.0f;
+    int      odOversample     = cfg::kOdOversampleDefault;
+    float    bassDb           = 0.0f;
+    float    midDb            = 0.0f;
+    float    trebleDb         = 0.0f;
+    float    tunerGateDb      = cfg::kTunerDefaultGateDb;
+    bool     vsync            = true;
+    bool     exclusive        = false;               // legacy compatibility flag
     std::array<int, cfg::kNumDspSlots> chainOrder = kDefaultChainOrder;
 };
 
@@ -269,60 +346,111 @@ inline bool SaveSettings(const char* path, const AppSettings& s) noexcept {
     if (path == nullptr) return false;
     std::FILE* fp = std::fopen(path, "w");
     if (!fp) return false;
-    std::fprintf(fp, "trim=%.6f\n",        s.trim);
-    std::fprintf(fp, "inputSelect=%d\n",   s.inputSelect);
-    std::fprintf(fp, "presetIndex=%d\n",   s.presetIndex);
-    std::fprintf(fp, "gateEnabled=%d\n",   s.gateEnabled ? 1 : 0);
-    std::fprintf(fp, "cabEnabled=%d\n",    s.cabEnabled  ? 1 : 0);
-    std::fprintf(fp, "odBypass=%d\n",      s.odBypass    ? 1 : 0);
-    std::fprintf(fp, "odDrive=%.4f\n",     s.odDrive);
-    std::fprintf(fp, "odBlend=%.4f\n",     s.odBlend);
-    std::fprintf(fp, "odOversample=%d\n",  ClampOversample(s.odOversample));
-    std::fprintf(fp, "bassDb=%.4f\n",      s.bassDb);
-    std::fprintf(fp, "midDb=%.4f\n",       s.midDb);
-    std::fprintf(fp, "trebleDb=%.4f\n",    s.trebleDb);
-    std::fprintf(fp, "tunerGateDb=%.4f\n", s.tunerGateDb);
-    std::fprintf(fp, "vsync=%d\n",         s.vsync       ? 1 : 0);
-    std::fprintf(fp, "exclusive=%d\n",     s.exclusive   ? 1 : 0);
-    std::fprintf(fp, "chainOrder=%d,%d,%d,%d,%d\n",
-                 s.chainOrder[0], s.chainOrder[1], s.chainOrder[2], s.chainOrder[3], s.chainOrder[4]);
+    const auto& ord = IsValidChainOrder(s.chainOrder) ? s.chainOrder : kDefaultChainOrder;
+    std::fprintf(fp, "{\n");
+    std::fprintf(fp, "  \"hostApi\": ");      detail::WriteJsonEscaped(fp, s.hostApi);      std::fprintf(fp, ",\n");
+    std::fprintf(fp, "  \"inputDevice\": ");  detail::WriteJsonEscaped(fp, s.inputDevice);  std::fprintf(fp, ",\n");
+    std::fprintf(fp, "  \"outputDevice\": "); detail::WriteJsonEscaped(fp, s.outputDevice); std::fprintf(fp, ",\n");
+    std::fprintf(fp, "  \"sampleRate\": %u,\n",   s.sampleRate);
+    std::fprintf(fp, "  \"bufferSize\": %d,\n",   ClampBufferSize(s.bufferSize));
+    std::fprintf(fp, "  \"trim\": %.6f,\n",       std::clamp(s.trim, cfg::kTrimMin, cfg::kTrimMax));
+    std::fprintf(fp, "  \"inputSelect\": %d,\n",  std::clamp(s.inputSelect, 0, 2));
+    std::fprintf(fp, "  \"presetIndex\": %d,\n",  std::clamp(s.presetIndex, 0, 3));
+    std::fprintf(fp, "  \"gateEnabled\": %s,\n",  s.gateEnabled ? "true" : "false");
+    std::fprintf(fp, "  \"cabEnabled\": %s,\n",   s.cabEnabled  ? "true" : "false");
+    std::fprintf(fp, "  \"odBypass\": %s,\n",     s.odBypass    ? "true" : "false");
+    std::fprintf(fp, "  \"odDrive\": %.4f,\n",    std::clamp(s.odDrive, cfg::kDriveMin, cfg::kDriveMax));
+    std::fprintf(fp, "  \"odBlend\": %.4f,\n",    std::clamp(s.odBlend, cfg::kBlendMin, cfg::kBlendMax));
+    std::fprintf(fp, "  \"odOversample\": %d,\n", ClampOversample(s.odOversample));
+    std::fprintf(fp, "  \"bassDb\": %.4f,\n",     std::clamp(s.bassDb,   cfg::kEqMinDb, cfg::kEqMaxDb));
+    std::fprintf(fp, "  \"midDb\": %.4f,\n",      std::clamp(s.midDb,    cfg::kEqMinDb, cfg::kEqMaxDb));
+    std::fprintf(fp, "  \"trebleDb\": %.4f,\n",   std::clamp(s.trebleDb, cfg::kEqMinDb, cfg::kEqMaxDb));
+    std::fprintf(fp, "  \"tunerGateDb\": %.4f,\n", std::clamp(s.tunerGateDb, cfg::kTunerMinGateDb, cfg::kTunerMaxGateDb));
+    std::fprintf(fp, "  \"vsync\": %s,\n",        s.vsync ? "true" : "false");
+    std::fprintf(fp, "  \"chainOrder\": [\"%s\", \"%s\", \"%s\", \"%s\", \"%s\"]\n",
+                 DspSlotName(ord[0]), DspSlotName(ord[1]), DspSlotName(ord[2]),
+                 DspSlotName(ord[3]), DspSlotName(ord[4]));
+    std::fprintf(fp, "}\n");
     std::fclose(fp);
     return true;
 }
 
 inline bool LoadSettings(const char* path, AppSettings& s) noexcept {
     if (path == nullptr) return false;
-    std::FILE* fp = std::fopen(path, "r");
+    std::FILE* fp = std::fopen(path, "rb");
     if (!fp) return false;
-    char line[128]{};
-    while (std::fgets(line, sizeof(line), fp)) {
-        int c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0;
-        if (std::sscanf(line, "chainOrder=%d,%d,%d,%d,%d", &c0, &c1, &c2, &c3, &c4) == 5) {
-            const std::array<int, cfg::kNumDspSlots> cand = { c0, c1, c2, c3, c4 };
-            if (IsValidChainOrder(cand)) s.chainOrder = cand;
-            continue;
-        }
-        char  key[64]{};
-        float val = 0.0f;
-        if (std::sscanf(line, "%63[^=]=%f", key, &val) == 2) {
-            if (std::strcmp(key, "trim") == 0)              s.trim         = std::clamp(val, cfg::kTrimMin, cfg::kTrimMax);
-            else if (std::strcmp(key, "inputSelect") == 0)  s.inputSelect  = std::clamp(static_cast<int>(val), 0, 2);
-            else if (std::strcmp(key, "presetIndex") == 0)  s.presetIndex  = std::clamp(static_cast<int>(val), 0, 3);
-            else if (std::strcmp(key, "gateEnabled") == 0)  s.gateEnabled  = (static_cast<int>(val) != 0);
-            else if (std::strcmp(key, "cabEnabled") == 0)   s.cabEnabled   = (static_cast<int>(val) != 0);
-            else if (std::strcmp(key, "odBypass") == 0)     s.odBypass     = (static_cast<int>(val) != 0);
-            else if (std::strcmp(key, "odDrive") == 0)      s.odDrive      = std::clamp(val, cfg::kDriveMin, cfg::kDriveMax);
-            else if (std::strcmp(key, "odBlend") == 0)      s.odBlend      = std::clamp(val, cfg::kBlendMin, cfg::kBlendMax);
-            else if (std::strcmp(key, "odOversample") == 0) s.odOversample = ClampOversample(static_cast<int>(val));
-            else if (std::strcmp(key, "bassDb") == 0)       s.bassDb       = std::clamp(val, cfg::kEqMinDb, cfg::kEqMaxDb);
-            else if (std::strcmp(key, "midDb") == 0)        s.midDb        = std::clamp(val, cfg::kEqMinDb, cfg::kEqMaxDb);
-            else if (std::strcmp(key, "trebleDb") == 0)     s.trebleDb     = std::clamp(val, cfg::kEqMinDb, cfg::kEqMaxDb);
-            else if (std::strcmp(key, "tunerGateDb") == 0)  s.tunerGateDb  = std::clamp(val, cfg::kTunerMinGateDb, cfg::kTunerMaxGateDb);
-            else if (std::strcmp(key, "vsync") == 0)        s.vsync        = (static_cast<int>(val) != 0);
-            else if (std::strcmp(key, "exclusive") == 0)    s.exclusive    = (static_cast<int>(val) != 0);
+    char buf[4096]{};
+    const size_t nRead = std::fread(buf, 1, sizeof(buf) - 1, fp);
+    std::fclose(fp);
+    if (nRead == 0) return false;
+    buf[nRead] = '\0';
+
+    detail::ReadJsonString(buf, "hostApi",      s.hostApi,      sizeof(s.hostApi));
+    detail::ReadJsonString(buf, "inputDevice",  s.inputDevice,  sizeof(s.inputDevice));
+    detail::ReadJsonString(buf, "outputDevice", s.outputDevice, sizeof(s.outputDevice));
+
+    float srVal = static_cast<float>(s.sampleRate);
+    detail::ReadJsonFloat(buf, "sampleRate", srVal, 0.0f, 384000.0f);
+    s.sampleRate = static_cast<uint32_t>(std::lround(srVal));
+
+    float bufVal = static_cast<float>(s.bufferSize);
+    detail::ReadJsonFloat(buf, "bufferSize", bufVal, 32.0f, 4096.0f);
+    s.bufferSize = static_cast<uint32_t>(ClampBufferSize(static_cast<uint32_t>(std::lround(bufVal))));
+
+    detail::ReadJsonFloat(buf, "trim", s.trim, cfg::kTrimMin, cfg::kTrimMax);
+
+    float tmpInt = static_cast<float>(s.inputSelect);
+    detail::ReadJsonFloat(buf, "inputSelect", tmpInt, 0.0f, 2.0f);
+    s.inputSelect = static_cast<int>(std::lround(tmpInt));
+
+    tmpInt = static_cast<float>(s.presetIndex);
+    detail::ReadJsonFloat(buf, "presetIndex", tmpInt, 0.0f, 3.0f);
+    s.presetIndex = static_cast<int>(std::lround(tmpInt));
+
+    detail::ReadJsonBool(buf, "gateEnabled", s.gateEnabled);
+    detail::ReadJsonBool(buf, "cabEnabled",  s.cabEnabled);
+    detail::ReadJsonBool(buf, "odBypass",    s.odBypass);
+    detail::ReadJsonFloat(buf, "odDrive",    s.odDrive,  cfg::kDriveMin,  cfg::kDriveMax);
+    detail::ReadJsonFloat(buf, "odBlend",    s.odBlend,  cfg::kBlendMin,  cfg::kBlendMax);
+
+    tmpInt = static_cast<float>(s.odOversample);
+    detail::ReadJsonFloat(buf, "odOversample", tmpInt, 1.0f, 4.0f);
+    s.odOversample = ClampOversample(static_cast<int>(std::lround(tmpInt)));
+
+    detail::ReadJsonFloat(buf, "bassDb",      s.bassDb,      cfg::kEqMinDb,         cfg::kEqMaxDb);
+    detail::ReadJsonFloat(buf, "midDb",       s.midDb,       cfg::kEqMinDb,         cfg::kEqMaxDb);
+    detail::ReadJsonFloat(buf, "trebleDb",    s.trebleDb,    cfg::kEqMinDb,         cfg::kEqMaxDb);
+    detail::ReadJsonFloat(buf, "tunerGateDb", s.tunerGateDb, cfg::kTunerMinGateDb,  cfg::kTunerMaxGateDb);
+    detail::ReadJsonBool(buf, "vsync", s.vsync);
+    detail::ReadJsonBool(buf, "exclusive", s.exclusive);
+    if (std::strcmp(s.hostApi, "wasapi_exclusive") == 0) s.exclusive = true;
+
+    if (const char* v = detail::FindJsonKey(buf, "chainOrder")) {
+        if (*v == '[') {
+            ++v;
+            std::array<int, cfg::kNumDspSlots> cand{};
+            int count = 0;
+            while (*v != '\0' && *v != ']' && count < cfg::kNumDspSlots) {
+                while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n' || *v == ',') ++v;
+                if (*v == '"') {
+                    ++v;
+                    char tok[16]{};
+                    size_t ti = 0;
+                    while (*v != '\0' && *v != '"' && ti + 1 < sizeof(tok)) tok[ti++] = *v++;
+                    if (*v == '"') ++v;
+                    cand[count++] = DspSlotFromName(tok);
+                } else if (*v >= '0' && *v <= '9') {
+                    cand[count++] = *v - '0';
+                    ++v;
+                } else {
+                    break;
+                }
+            }
+            if (count == cfg::kNumDspSlots && IsValidChainOrder(cand)) {
+                s.chainOrder = cand;
+            }
         }
     }
-    std::fclose(fp);
     return true;
 }
 

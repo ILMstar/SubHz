@@ -954,13 +954,13 @@ int main() {
     // ---- Audio engine ---------------------------------------------------------------
     auto engine = std::make_unique<AudioEngine>();
     engine->ImportSettings(settings);
-    if (engine->Start(settings.exclusive)) {
-        const LatencyInfo lat = engine->Latency();
-        TraceLog(LOG_INFO, "SubHz: WASAPI %s | in: %s | out: %s | %u x %u frames @ %u Hz",
-                 engine->Exclusive() ? "EXCLUSIVE" : "SHARED", engine->CaptureName(),
-                 engine->PlaybackName(), lat.periodFrames, lat.periods, lat.sampleRate);
+    if (engine->Start()) {
+        const AudioStreamMetrics m = engine->StreamMetrics();
+        TraceLog(LOG_INFO, "SubHz: %s | in: %s | out: %s | %u smp @ %.0f Hz | RTL %.2f ms",
+                 HostApiDisplayName(m.activeHostApi), m.inputDeviceName.c_str(),
+                 m.outputDeviceName.c_str(), m.bufferFrames, m.sampleRate, m.roundTripLatencyMs);
     } else {
-        TraceLog(LOG_WARNING, "SubHz: failed to open WASAPI full-duplex device");
+        TraceLog(LOG_WARNING, "SubHz: failed to open full-duplex audio stream");
     }
 
     // ---- Analysis buffers -----------------------------------------------------------

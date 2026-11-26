@@ -332,10 +332,15 @@ int main() {
     }
 
     // =================================================================================
-    //  TEST 14: Settings persistence round-trip, limiter & lock-free buffer safety
+    //  TEST 14: config.json persistence round-trip, limiter & lock-free buffer safety
     // =================================================================================
     {
         AppSettings saved{};
+        std::snprintf(saved.hostApi,      sizeof(saved.hostApi),      "asio");
+        std::snprintf(saved.inputDevice,  sizeof(saved.inputDevice),  "Focusrite \"Scarlett\" 2i2 USB");
+        std::snprintf(saved.outputDevice, sizeof(saved.outputDevice), "Focusrite Scarlett 2i2 USB");
+        saved.sampleRate  = 96000;
+        saved.bufferSize  = 256;
         saved.trim        = 2.5f;
         saved.inputSelect = 1;
         saved.presetIndex = 3;
@@ -350,12 +355,17 @@ int main() {
         saved.tunerGateDb = -40.0f;
         saved.vsync       = false;
 
-        const char* tmpCfg = "subhz_test_tmp.cfg";
+        const char* tmpCfg = "subhz_test_tmp.json";
         assert(SaveSettings(tmpCfg, saved));
         AppSettings loaded{};
         assert(LoadSettings(tmpCfg, loaded));
         std::remove(tmpCfg);
 
+        assert(std::strcmp(loaded.hostApi,      saved.hostApi) == 0);
+        assert(std::strcmp(loaded.inputDevice,  saved.inputDevice) == 0);
+        assert(std::strcmp(loaded.outputDevice, saved.outputDevice) == 0);
+        assert(loaded.sampleRate == saved.sampleRate);
+        assert(loaded.bufferSize == saved.bufferSize);
         assert(std::fabs(loaded.trim - saved.trim) < 1e-4f);
         assert(loaded.inputSelect == saved.inputSelect);
         assert(loaded.presetIndex == saved.presetIndex);
@@ -379,7 +389,7 @@ int main() {
         for (float y : safeOut) {
             assert(std::isfinite(y) && std::fabs(y) <= cfg::kLimiterCeiling);
         }
-        std::printf("[PASS] 14. Config persistence round-trip, +40 dB limiter & NaN safety verified\n");
+        std::printf("[PASS] 14. config.json round-trip, +40 dB limiter & NaN safety verified\n");
     }
 
     // =================================================================================
@@ -582,6 +592,102 @@ int main() {
         std::printf("[PASS] 18. IDspNode::prepare() dynamic sample-rate scaling (44.1 / 96 kHz) verified\n");
     }
 
-    std::printf("\nALL 18 SUBHZ AUDIT VERIFICATION TESTS PASSED!\n");
+    // =================================================================================
+    //  TEST 19: Mock IAudioBackend fallback on missing USB device, native SR, RTL & XRuns
+    // =================================================================================
+    {
+        class MockAudioBackend final : public IAudioBackend {
+        public:
+            std::vector<HostApiKind> availableHostApis() const override {
+                return { HostApiKind::Asio, HostApiKind::WasapiExclusive, HostApiKind::WasapiShared };
+            }
+            std::vector<AudioDeviceInfo> enumerateDevices(HostApiKind api) override {
+                AudioDeviceInfo dev;
+                dev.name                 = "System Built-in Audio";
+                dev.hostApi              = api;
+                dev.maxInputChannels     = 2;
+                dev.maxOutputChannels    = 2;
+                dev.defaultSampleRate    = 96000.0;
+                dev.supportedSampleRates = { 44100.0, 48000.0, 96000.0 };
+                dev.isDefaultInput       = true;
+                dev.isDefaultOutput      = true;
+                return { dev };
+            }
+            bool openStream(const AudioStreamConfig& cfg, AudioCallback cb) override {
+                if (!cfg.inputDeviceName.empty() && cfg.inputDeviceName != "System Built-in Audio") {
+                    lastError_ = "Unplugged USB device";
+                    return false;
+                }
+                if (cfg.hostApi == HostApiKind::Asio) {
+                    lastError_ = "No ASIO hardware";
+                    return false;
+                }
+                callback_                 = std::move(cb);
+                metrics_.activeHostApi    = cfg.hostApi;
+                metrics_.inputDeviceName  = "System Built-in Audio";
+                metrics_.outputDeviceName = "System Built-in Audio";
+                metrics_.sampleRate       = (cfg.sampleRate > 0.0) ? cfg.sampleRate : 96000.0;
+                metrics_.bufferFrames     = cfg.bufferFrames;
+                metrics_.inputLatencyMs   = 2.8;
+                metrics_.outputLatencyMs  = 3.4;
+                metrics_.roundTripLatencyMs = 6.2;
+                return true;
+            }
+            bool start() override { running_ = true; return true; }
+            void stop() override { running_ = false; }
+            bool isRunning() const noexcept override { return running_; }
+            bool isDeviceLost() const noexcept override { return false; }
+            AudioStreamMetrics metrics() const override { return metrics_; }
+            uint64_t xrunCount() const noexcept override { return xruns_.load(std::memory_order_relaxed); }
+            void resetXrunCount() noexcept override { xruns_.store(0, std::memory_order_relaxed); }
+            const char* lastError() const noexcept override { return lastError_.c_str(); }
+
+            void TriggerXrunForTest() noexcept { xruns_.fetch_add(1, std::memory_order_relaxed); }
+
+        private:
+            bool                  running_ = false;
+            std::atomic<uint64_t> xruns_{0};
+            AudioStreamMetrics    metrics_{};
+            AudioCallback         callback_;
+            std::string           lastError_;
+        };
+
+        auto mockRaw = std::make_unique<MockAudioBackend>();
+        MockAudioBackend* mockPtr = mockRaw.get();
+        AudioEngine engine(std::move(mockRaw));
+
+        AppSettings s{};
+        std::snprintf(s.hostApi,      sizeof(s.hostApi),      "wasapi_exclusive");
+        std::snprintf(s.inputDevice,  sizeof(s.inputDevice),  "Focusrite USB (Unplugged)");
+        std::snprintf(s.outputDevice, sizeof(s.outputDevice), "Focusrite USB (Unplugged)");
+        s.sampleRate = 0; // negotiate native device rate
+        s.bufferSize = 128;
+        engine.ImportSettings(s);
+
+        assert(engine.Start());
+        assert(engine.Running());
+        const AudioStreamMetrics m = engine.StreamMetrics();
+        assert(std::fabs(m.sampleRate - 96000.0) < 1.0);
+        assert(std::fabs(engine.SampleRate() - 96000.0f) < 1.0f);
+        assert(std::fabs(m.roundTripLatencyMs - 6.2) < 1e-3);
+        assert(std::strcmp(engine.CaptureName(), "System Built-in Audio") == 0);
+
+        char notice[160]{};
+        bool warn = false;
+        assert(engine.ConsumeNotice(notice, sizeof(notice), warn) && warn);
+
+        assert(engine.XrunCount() == 0);
+        mockPtr->TriggerXrunForTest();
+        assert(engine.XrunCount() == 1);
+        engine.ResetXrunCount();
+        assert(engine.XrunCount() == 0);
+
+        AppSettings exported{};
+        engine.ExportSettings(exported);
+        assert(std::strcmp(exported.inputDevice, "") == 0); // cleared missing device after fallback
+        std::printf("[PASS] 19. Mock IAudioBackend missing-device fallback, 96kHz native SR, RTL & XRuns verified\n");
+    }
+
+    std::printf("\nALL 19 SUBHZ AUDIT VERIFICATION TESTS PASSED!\n");
     return 0;
 }

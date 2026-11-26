@@ -57,60 +57,177 @@ public:
     AudioEngine(const AudioEngine&)            = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // Opens full-duplex stream: shared mode first by default (preserves mic-array APOs),
-    // exclusive mode as fallback (or primary when preferExclusive == true).
-    bool Start(bool preferExclusive = false) {
+    // Opens full-duplex audio stream using configured hostApi/devices/sampleRate/bufferSize,
+    // silently falling back to system defaults or lower-priority platform APIs when needed.
+    bool Start() {
         if (running_) return true;
+        if (!backend_) return false;
         simulatedDeviceLost_.store(false, std::memory_order_relaxed);
-        RefreshDeviceLists(preferExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
 
-        const HostApiKind first  = preferExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared;
-        const HostApiKind second = preferExclusive ? HostApiKind::WasapiShared    : HostApiKind::WasapiExclusive;
-
-        if (TryStart(first)) {
-            exclusive_ = (first == HostApiKind::WasapiExclusive);
-        } else if (TryStart(second)) {
-            exclusive_ = (second == HostApiKind::WasapiExclusive);
-            if (preferExclusive && !exclusive_) {
-                SetNotice("EXCLUSIVE MODE BUSY/UNSUPPORTED - FALLBACK TO WASAPI SHARED", true);
+        const auto availApis = backend_->availableHostApis();
+        if (desiredConfig_.hostApi != HostApiKind::Auto) {
+            if (TryStart(desiredConfig_)) {
+                running_ = true;
+                return true;
             }
-        } else {
-            SetNotice("NO DUPLEX AUDIO ENDPOINT AVAILABLE", true);
-            return false;
+            if (!desiredConfig_.inputDeviceName.empty() || !desiredConfig_.outputDeviceName.empty()) {
+                AudioStreamConfig defCfg = desiredConfig_;
+                defCfg.inputDeviceName.clear();
+                defCfg.outputDeviceName.clear();
+                if (TryStart(defCfg)) {
+                    desiredConfig_.inputDeviceName.clear();
+                    desiredConfig_.outputDeviceName.clear();
+                    SetNotice("SAVED AUDIO DEVICE UNAVAILABLE - USING SYSTEM DEFAULT", true);
+                    running_ = true;
+                    return true;
+                }
+            }
         }
-        running_ = true;
-        return true;
-    }
 
-    // Returns true if the requested driver mode was actually entered; sets an explicit
-    // HUD warning banner if Exclusive mode was rejected and fell back to Shared mode.
-    bool ToggleDriverMode() {
-        const bool targetExclusive = !exclusive_;
-        Stop();
-        if (!Start(targetExclusive)) return false;
-        if (exclusive_ == targetExclusive) {
-            SetNotice(exclusive_ ? "DRIVER MODE: WASAPI EXCLUSIVE (PRO AUDIO)"
-                                 : "DRIVER MODE: WASAPI SHARED",
-                      false);
-            return true;
+        // Cross-platform priority fallback (Windows: ASIO -> WASAPI Excl -> WASAPI Shared;
+        // macOS: CoreAudio; Linux: JACK -> ALSA)
+        for (HostApiKind api : availApis) {
+            AudioStreamConfig cand = desiredConfig_;
+            cand.hostApi = api;
+            if (TryStart(cand)) {
+                running_ = true;
+                return true;
+            }
+            if (!cand.inputDeviceName.empty() || !cand.outputDeviceName.empty()) {
+                cand.inputDeviceName.clear();
+                cand.outputDeviceName.clear();
+                if (TryStart(cand)) {
+                    desiredConfig_.inputDeviceName.clear();
+                    desiredConfig_.outputDeviceName.clear();
+                    SetNotice("SAVED AUDIO DEVICE UNAVAILABLE - USING SYSTEM DEFAULT", true);
+                    running_ = true;
+                    return true;
+                }
+            }
         }
+
+        SetNotice("NO DUPLEX AUDIO ENDPOINT AVAILABLE", true);
         return false;
     }
 
-    // Cycle capture (input) hardware endpoint: -1 (System Default) -> 0 -> 1 ...
-    bool CycleCaptureDevice() {
-        const bool keepExclusive = exclusive_;
+    bool Start(bool preferExclusive) {
+        if (preferExclusive) {
+            desiredConfig_.hostApi = HostApiKind::WasapiExclusive;
+        }
+        return Start();
+    }
+
+    bool RestartStream() {
         Stop();
-        RefreshDeviceLists(keepExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
-        if (captureDevices_.empty()) {
-            selectedCaptureIdx_ = -1;
-        } else {
-            selectedCaptureIdx_ += 1;
-            if (selectedCaptureIdx_ >= static_cast<int>(captureDevices_.size())) {
-                selectedCaptureIdx_ = -1;
+        return Start();
+    }
+
+    std::vector<HostApiKind> AvailableHostApis() const {
+        return backend_ ? backend_->availableHostApis() : std::vector<HostApiKind>{};
+    }
+
+    std::vector<AudioDeviceInfo> EnumerateDevices(HostApiKind api = HostApiKind::Auto) {
+        if (!backend_) return {};
+        const HostApiKind target = (api == HostApiKind::Auto) ? ActiveHostApi() : api;
+        return backend_->enumerateDevices(target);
+    }
+
+    bool SetHostApi(HostApiKind api) {
+        if (desiredConfig_.hostApi == api && running_) return true;
+        desiredConfig_.hostApi = api;
+        desiredConfig_.inputDeviceName.clear();
+        desiredConfig_.outputDeviceName.clear();
+        const bool ok = RestartStream();
+        if (ok) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "AUDIO DRIVER: %s",
+                          HostApiDisplayName(metrics_.activeHostApi));
+            SetNotice(msg, false);
+        }
+        return ok;
+    }
+
+    bool ToggleDriverMode() {
+        const auto apis = AvailableHostApis();
+        if (apis.empty()) return false;
+        const HostApiKind cur = ActiveHostApi();
+        size_t nextIdx = 0;
+        for (size_t i = 0; i < apis.size(); ++i) {
+            if (apis[i] == cur) {
+                nextIdx = (i + 1) % apis.size();
+                break;
             }
         }
-        const bool ok = Start(keepExclusive);
+        const HostApiKind target = apis[nextIdx];
+        Stop();
+        desiredConfig_.hostApi = target;
+        if (!TryStart(desiredConfig_)) {
+            desiredConfig_.inputDeviceName.clear();
+            desiredConfig_.outputDeviceName.clear();
+            if (!Start()) return false;
+        } else {
+            running_ = true;
+        }
+        if (metrics_.activeHostApi == target) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "DRIVER MODE [E]: %s", HostApiDisplayName(target));
+            SetNotice(msg, false);
+            return true;
+        }
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "%s BUSY/UNSUPPORTED - FALLBACK TO %s",
+                      HostApiDisplayName(target), HostApiDisplayName(metrics_.activeHostApi));
+        SetNotice(msg, true);
+        return false;
+    }
+
+    bool SetInputDeviceByName(const std::string& name) {
+        desiredConfig_.inputDeviceName = name;
+        if (ActiveHostApi() == HostApiKind::Asio && !name.empty()) {
+            desiredConfig_.outputDeviceName = name;
+        }
+        return RestartStream();
+    }
+
+    bool SetOutputDeviceByName(const std::string& name) {
+        desiredConfig_.outputDeviceName = name;
+        if (ActiveHostApi() == HostApiKind::Asio && !name.empty()) {
+            desiredConfig_.inputDeviceName = name;
+        }
+        return RestartStream();
+    }
+
+    bool SetPreferredSampleRate(double sr) {
+        desiredConfig_.sampleRate = sr;
+        return RestartStream();
+    }
+
+    bool SetBufferFrames(uint32_t frames) {
+        desiredConfig_.bufferFrames = static_cast<uint32_t>(ClampBufferSize(frames));
+        return RestartStream();
+    }
+
+    // Cycle capture (input) hardware endpoint: System Default -> dev 0 -> dev 1 ...
+    bool CycleCaptureDevice() {
+        const auto devs = EnumerateDevices(ActiveHostApi());
+        std::vector<std::string> names;
+        for (const auto& d : devs) {
+            if (d.maxInputChannels > 0) names.push_back(d.name);
+        }
+        std::string nextName;
+        if (!names.empty()) {
+            if (desiredConfig_.inputDeviceName.empty()) {
+                nextName = names.front();
+            } else {
+                for (size_t i = 0; i < names.size(); ++i) {
+                    if (names[i] == desiredConfig_.inputDeviceName) {
+                        if (i + 1 < names.size()) nextName = names[i + 1];
+                        break;
+                    }
+                }
+            }
+        }
+        const bool ok = SetInputDeviceByName(nextName);
         if (ok) {
             char msg[160]{};
             std::snprintf(msg, sizeof(msg), "INPUT DEVICE [D]: %.110s", CaptureName());
@@ -119,20 +236,27 @@ public:
         return ok;
     }
 
-    // Cycle playback (output) hardware endpoint: -1 (System Default) -> 0 -> 1 ...
+    // Cycle playback (output) hardware endpoint: System Default -> dev 0 -> dev 1 ...
     bool CyclePlaybackDevice() {
-        const bool keepExclusive = exclusive_;
-        Stop();
-        RefreshDeviceLists(keepExclusive ? HostApiKind::WasapiExclusive : HostApiKind::WasapiShared);
-        if (playbackDevices_.empty()) {
-            selectedPlaybackIdx_ = -1;
-        } else {
-            selectedPlaybackIdx_ += 1;
-            if (selectedPlaybackIdx_ >= static_cast<int>(playbackDevices_.size())) {
-                selectedPlaybackIdx_ = -1;
+        const auto devs = EnumerateDevices(ActiveHostApi());
+        std::vector<std::string> names;
+        for (const auto& d : devs) {
+            if (d.maxOutputChannels > 0) names.push_back(d.name);
+        }
+        std::string nextName;
+        if (!names.empty()) {
+            if (desiredConfig_.outputDeviceName.empty()) {
+                nextName = names.front();
+            } else {
+                for (size_t i = 0; i < names.size(); ++i) {
+                    if (names[i] == desiredConfig_.outputDeviceName) {
+                        if (i + 1 < names.size()) nextName = names[i + 1];
+                        break;
+                    }
+                }
             }
         }
-        const bool ok = Start(keepExclusive);
+        const bool ok = SetOutputDeviceByName(nextName);
         if (ok) {
             char msg[160]{};
             std::snprintf(msg, sizeof(msg), "OUTPUT DEVICE [F2]: %.110s", PlaybackName());
@@ -478,6 +602,16 @@ public:
         if (IsValidChainOrder(s.chainOrder)) {
             packedOrder_.store(PackOrder(s.chainOrder), std::memory_order_relaxed);
         }
+
+        desiredConfig_.hostApi          = HostApiFromId(s.hostApi);
+        if (desiredConfig_.hostApi == HostApiKind::Auto && s.exclusive) {
+            desiredConfig_.hostApi = HostApiKind::WasapiExclusive;
+        }
+        desiredConfig_.inputDeviceName  = s.inputDevice;
+        desiredConfig_.outputDeviceName = s.outputDevice;
+        desiredConfig_.sampleRate       = static_cast<double>(s.sampleRate);
+        desiredConfig_.bufferFrames     = static_cast<uint32_t>(ClampBufferSize(s.bufferSize));
+
         const TonePreset& p = kPresets[presetIndex_];
         presetModified_ = (s.cabEnabled != p.cabEnabled || s.odBypass != p.odBypass ||
                            std::fabs(s.odDrive - p.odDrive) > 1e-3f ||
@@ -489,6 +623,11 @@ public:
     }
 
     void ExportSettings(AppSettings& s) const noexcept {
+        std::snprintf(s.hostApi,      sizeof(s.hostApi),      "%s", HostApiToId(desiredConfig_.hostApi));
+        std::snprintf(s.inputDevice,  sizeof(s.inputDevice),  "%s", desiredConfig_.inputDeviceName.c_str());
+        std::snprintf(s.outputDevice, sizeof(s.outputDevice), "%s", desiredConfig_.outputDeviceName.c_str());
+        s.sampleRate   = static_cast<uint32_t>(std::lround(desiredConfig_.sampleRate));
+        s.bufferSize   = desiredConfig_.bufferFrames;
         s.trim         = Trim();
         s.inputSelect  = static_cast<int>(Input());
         s.presetIndex  = PresetIndex();
@@ -517,7 +656,11 @@ public:
 
     // ---- Device info & loss / fallback notifications --------------------------------
     bool        Running() const noexcept   { return running_ && backend_ && backend_->isRunning(); }
-    bool        Exclusive() const noexcept { return exclusive_; }
+    bool        Exclusive() const noexcept { return ActiveHostApi() == HostApiKind::WasapiExclusive; }
+    HostApiKind ActiveHostApi() const noexcept {
+        return running_ ? metrics_.activeHostApi : desiredConfig_.hostApi;
+    }
+    const AudioStreamConfig& DesiredConfig() const noexcept { return desiredConfig_; }
     bool        DeviceLost() const noexcept {
         return simulatedDeviceLost_.load(std::memory_order_relaxed) ||
                (backend_ && backend_->isDeviceLost());
@@ -607,32 +750,9 @@ private:
         hasNotice_.store(true, std::memory_order_release);
     }
 
-    void RefreshDeviceLists(HostApiKind api) {
-        captureDevices_.clear();
-        playbackDevices_.clear();
-        if (!backend_) return;
-        for (const auto& d : backend_->enumerateDevices(api)) {
-            if (d.maxInputChannels > 0)  captureDevices_.push_back(d);
-            if (d.maxOutputChannels > 0) playbackDevices_.push_back(d);
-        }
-    }
-
-    bool TryStart(HostApiKind api) {
+    bool TryStart(const AudioStreamConfig& streamCfg) {
         if (!backend_) return false;
-        AudioStreamConfig cfgStream;
-        cfgStream.hostApi        = api;
-        cfgStream.sampleRate     = static_cast<double>(cfg::kSampleRate);
-        cfgStream.bufferFrames   = cfg::kPeriodFrames;
-        cfgStream.inputChannels  = cfg::kChannelsIn;
-        cfgStream.outputChannels = cfg::kChannelsOut;
-        if (selectedCaptureIdx_ >= 0 && selectedCaptureIdx_ < static_cast<int>(captureDevices_.size())) {
-            cfgStream.inputDeviceName = captureDevices_[selectedCaptureIdx_].name;
-        }
-        if (selectedPlaybackIdx_ >= 0 && selectedPlaybackIdx_ < static_cast<int>(playbackDevices_.size())) {
-            cfgStream.outputDeviceName = playbackDevices_[selectedPlaybackIdx_].name;
-        }
-
-        if (!backend_->openStream(cfgStream, [this](const float* in, float* out, uint32_t frames, double) {
+        if (!backend_->openStream(streamCfg, [this](const float* in, float* out, uint32_t frames, double) {
                 ProcessInterleaved(out, in, frames);
             })) {
             return false;
@@ -699,14 +819,10 @@ private:
 
     // Audio backend & endpoint state
     std::unique_ptr<IAudioBackend> backend_;
+    AudioStreamConfig              desiredConfig_{};
     bool                           running_             = false;
-    bool                           exclusive_           = false;
     std::atomic<bool>              simulatedDeviceLost_{false};
     std::atomic<bool>              deviceLostNotified_{false};
-    std::vector<AudioDeviceInfo>   captureDevices_;
-    std::vector<AudioDeviceInfo>   playbackDevices_;
-    int                            selectedCaptureIdx_  = -1;
-    int                            selectedPlaybackIdx_ = -1;
     AudioStreamMetrics             metrics_{};
     LatencyInfo                    latency_{};
 
